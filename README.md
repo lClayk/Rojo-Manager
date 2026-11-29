@@ -9,7 +9,7 @@ A tray app for Windows and macOS that runs the [Rojo](https://rojo.space) server
 - Start, stop, and watch a Rojo server per project, each on its own port, from the window or the tray menu.
 - Link a project to its place, open it in Studio with one click, and let Rojo connect on its own.
 - Install Rojo, Rokit, Wally, and other tools, and a project's pinned tools and packages.
-- Crashed servers restart, failures show as notifications, and app updates install with one click.
+- Crashed servers restart, failures and updates show as notifications, and app updates install with one click.
 - Agents can do all of it through the bundled MCP server, and run Luau in Studio.
 
 Questions, feedback, and release updates are on the [DevForum thread](https://devforum.roblox.com/t/4980026).
