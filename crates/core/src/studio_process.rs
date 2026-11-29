@@ -17,6 +17,9 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
@@ -115,8 +118,46 @@ mod platform {
                 let _ = CloseHandle(job);
                 return;
             }
-            families.insert(pid, Family { job: job.0 as isize, members: Vec::new() });
+            // A playtest already running, as after a restart of Rojo Manager or when a shown Studio is
+            // hidden: its Studios join too, so they show and hide with it and report the clients they add.
+            let members = descendants(pid);
+            for member in &members {
+                if let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, *member) {
+                    let _ = AssignProcessToJobObject(job, process);
+                    let _ = CloseHandle(process);
+                }
+            }
+            families.insert(pid, Family { job: job.0 as isize, members });
         }
+    }
+
+    /// The running Studios a process started, at any depth.
+    fn descendants(root: u32) -> Vec<u32> {
+        let mut processes = Vec::new(); // (process, parent)
+        // SAFETY: a snapshot of the process list, read with a correctly sized entry and closed below.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        let mut found = vec![root];
+        let mut next = 0;
+        while let Some(&parent) = found.get(next) {
+            let children: Vec<u32> = processes
+                .iter()
+                .filter(|(pid, of)| *of == parent && *pid != parent && !found.contains(pid))
+                .map(|(pid, _)| *pid)
+                .collect();
+            found.extend(children);
+            next += 1;
+        }
+        found.retain(|pid| *pid != root && super::is_studio(*pid));
+        found
     }
 
     /// Wait for job notifications: a Studio started by a watched one is hidden while it starts, if
@@ -132,10 +173,17 @@ mod platform {
             let (root, pid) = (key as u32, overlapped as usize as u32);
             match message {
                 NEW_PROCESS if pid != root && super::is_studio(pid) => {
-                    if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
-                        family.members.push(pid);
-                    }
-                    if hidden(root) != Some(false) {
+                    // A running Studio `watch` added is reported too; it is not starting.
+                    let Some(new) = families().as_mut().and_then(|families| families.get_mut(&root)).map(|family| {
+                        let new = !family.members.contains(&pid);
+                        if new {
+                            family.members.push(pid);
+                        }
+                        new
+                    }) else {
+                        continue;
+                    };
+                    if new && hidden(root) != Some(false) {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
                 }
