@@ -1,5 +1,6 @@
 //! One Roblox Studio process, found through its bridge's connection: open it hidden, show or hide
-//! its windows, and end it. Hiding is Windows only; elsewhere Studio opens visible.
+//! its windows (with those of the playtest Studios it starts), and end it. Hiding is Windows only;
+//! elsewhere Studio opens visible.
 
 use std::io;
 use std::path::Path;
@@ -15,19 +16,199 @@ mod platform {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-    use windows::Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{
+        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        WaitForSingleObject,
+    };
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
     };
     use windows::core::{BOOL, HSTRING, w};
 
     /// The windows `hide` hid, by process, so `show` brings back the same ones.
     static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
-    /// Processes opened hidden that are still starting; `show` takes one out to end its hiding.
-    static STARTING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// Processes opened hidden that are still starting, each with the number of its hiding loop;
+    /// `show` takes one out to end its hiding.
+    static STARTING: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
+    /// multiplayer playtest's server and clients.
+    static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
+
+    struct Family {
+        job: isize,
+        members: Vec<u32>,
+    }
+
+    // Job notifications, from winnt.h.
+    const ACTIVE_PROCESS_ZERO: u32 = 4;
+    const NEW_PROCESS: u32 = 6;
+    const EXIT_PROCESS: u32 = 7;
+    const ABNORMAL_EXIT_PROCESS: u32 = 8;
+
+    fn families() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Family>>> {
+        FAMILIES.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The Studios this one started that are still running.
+    fn members(pid: u32) -> Vec<u32> {
+        families().as_ref().and_then(|families| families.get(&pid)).map(|f| f.members.clone()).unwrap_or_default()
+    }
+
+    /// The Studio a playtest process belongs to: the hidden Studio that started it, else itself.
+    pub fn root(pid: u32) -> u32 {
+        let families = families();
+        let found = families.iter().flatten().find(|(_, family)| family.members.contains(&pid));
+        found.map_or(pid, |(root, _)| *root)
+    }
+
+    /// The completion port every job reports to, and the thread that waits on it, made on first use.
+    fn port() -> Option<HANDLE> {
+        static PORT: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+        let port = PORT.get_or_init(|| {
+            // SAFETY: a new port, not tied to a file; it lives as long as the app.
+            let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.ok()?;
+            let raw = port.0 as isize;
+            std::thread::spawn(move || follow_jobs(HANDLE(raw as *mut _)));
+            Some(raw)
+        });
+        port.map(|raw| HANDLE(raw as *mut _))
+    }
+
+    /// Put a hidden Studio, or one being hidden, in a job of ours, so the Studios it starts, such as
+    /// a multiplayer playtest's server and clients, are reported as they start and hidden with it.
+    /// Waits on Windows, so it costs nothing until then. Repeat calls do nothing.
+    pub fn watch(pid: u32) {
+        let mut families = families();
+        let families = families.get_or_insert_default();
+        if families.contains_key(&pid) || families.values().any(|family| family.members.contains(&pid)) {
+            return;
+        }
+        let Some(port) = port() else { return };
+        // A child that asks to leave the job may, so Studio's own process launches never fail.
+        let basic =
+            JOBOBJECT_BASIC_LIMIT_INFORMATION { LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK, ..Default::default() };
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { BasicLimitInformation: basic, ..Default::default() };
+        let link = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: pid as usize as *mut _, CompletionPort: port };
+        // SAFETY: plain Win32 calls with structs that outlive them; every handle is closed on failure.
+        // No kill-on-close limit: the job ends with its processes, never the other way round.
+        unsafe {
+            let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return };
+            let set = |class, info: *const std::ffi::c_void, size: usize| {
+                SetInformationJobObject(job, class, info, size as u32).is_ok()
+            };
+            let joined = set(JobObjectExtendedLimitInformation, &limits as *const _ as _, size_of_val(&limits))
+                && set(JobObjectAssociateCompletionPortInformation, &link as *const _ as _, size_of_val(&link))
+                && OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid).is_ok_and(|process| {
+                    let assigned = AssignProcessToJobObject(job, process).is_ok();
+                    let _ = CloseHandle(process);
+                    assigned
+                });
+            if !joined {
+                let _ = CloseHandle(job);
+                return;
+            }
+            // A playtest already running, as after a restart of Rojo Manager or when a shown Studio is
+            // hidden: its Studios join too, so they show and hide with it and report the clients they add.
+            // One still loading has no window yet for a hide to find, so it is hidden as it starts.
+            let members = descendants(pid);
+            for member in &members {
+                if let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, *member) {
+                    let _ = AssignProcessToJobObject(job, process);
+                    let _ = CloseHandle(process);
+                }
+                if hidden(*member).is_none() {
+                    hide_while_starting(*member, Instant::now() + super::STARTUP);
+                }
+            }
+            families.insert(pid, Family { job: job.0 as isize, members });
+        }
+    }
+
+    /// The running Studios a process started, at any depth.
+    fn descendants(root: u32) -> Vec<u32> {
+        let mut processes = Vec::new(); // (process, parent)
+        // SAFETY: a snapshot of the process list, read with a correctly sized entry and closed below.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        let mut found = vec![root];
+        let mut next = 0;
+        while let Some(&parent) = found.get(next) {
+            let children: Vec<u32> = processes
+                .iter()
+                .filter(|(pid, of)| *of == parent && *pid != parent && !found.contains(pid))
+                .map(|(pid, _)| *pid)
+                .collect();
+            found.extend(children);
+            next += 1;
+        }
+        found.retain(|pid| *pid != root && super::is_studio(*pid));
+        found
+    }
+
+    /// Wait for job notifications: a Studio started by a watched one is hidden while it starts, if
+    /// that one is still hidden, and remembered until it exits.
+    fn follow_jobs(port: HANDLE) {
+        loop {
+            let (mut message, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
+            // SAFETY: all three are valid out pointers. A job's "overlapped" is the process ID it is about.
+            let waited = unsafe { GetQueuedCompletionStatus(port, &mut message, &mut key, &mut overlapped, INFINITE) };
+            if waited.is_err() {
+                return; // the port itself failed
+            }
+            let (root, pid) = (key as u32, overlapped as usize as u32);
+            match message {
+                NEW_PROCESS if pid != root && super::is_studio(pid) => {
+                    // A running Studio `watch` added is reported too; it is not starting.
+                    let Some(new) = families().as_mut().and_then(|families| families.get_mut(&root)).map(|family| {
+                        let new = !family.members.contains(&pid);
+                        if new {
+                            family.members.push(pid);
+                        }
+                        new
+                    }) else {
+                        continue;
+                    };
+                    if new && hidden(root) != Some(false) {
+                        hide_while_starting(pid, Instant::now() + super::STARTUP);
+                    }
+                }
+                EXIT_PROCESS | ABNORMAL_EXIT_PROCESS if pid != root => {
+                    if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
+                        family.members.retain(|member| *member != pid);
+                    }
+                }
+                // The family ends with its Studio, whose process number may be reused, even when a
+                // process it started (such as an updater relaunching Studio) lives on.
+                EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
+                    if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
+                        // SAFETY: the job handle came from CreateJobObjectW and is closed once.
+                        let _ = unsafe { CloseHandle(HANDLE(family.job as *mut _)) };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn owner(window: HWND) -> u32 {
         let mut pid = 0u32;
@@ -95,12 +276,19 @@ mod platform {
         main_window(pid).map(|window| !visible(window))
     }
 
-    /// Hide the process's visible windows. With `remember`, `show` brings the same ones back.
+    /// Hide the process's visible windows. With `remember`, `show` brings the same ones back, and the
+    /// windows are hidden when this returns; without, a starting Studio is not waited for, as it is
+    /// busy then, so all its windows are asked at once.
     pub fn hide(pid: u32, remember: bool) {
         let shown: Vec<HWND> = windows_of(pid).into_iter().filter(|window| visible(*window)).collect();
         for window in &shown {
-            // SAFETY: a plain call; a window closed meanwhile is ignored.
-            let _ = unsafe { ShowWindow(*window, SW_HIDE) };
+            // SAFETY: plain calls; a window closed meanwhile is ignored.
+            let _ = unsafe {
+                match remember {
+                    true => ShowWindow(*window, SW_HIDE),
+                    false => ShowWindowAsync(*window, SW_HIDE),
+                }
+            };
         }
         if remember && !shown.is_empty() {
             let mut hidden = HIDDEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -108,16 +296,33 @@ mod platform {
         }
     }
 
-    /// Show Studio's main window and the windows `hide` hid, and bring it to the front.
+    /// Hide a Studio and the playtest Studios it started, so `show` brings them all back.
+    pub fn hide_family(pid: u32) {
+        watch(pid);
+        for member in members(pid) {
+            // Still loading: its window does not exist yet for the hide to find.
+            if hidden(member).is_none() {
+                hide_while_starting(member, Instant::now() + super::STARTUP);
+            }
+            hide(member, true);
+        }
+        hide(pid, true);
+    }
+
+    /// Show Studio's main window and the windows `hide` hid, with those of the playtest Studios it
+    /// started, and bring it to the front.
     pub fn show(pid: u32) {
-        STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|starting| *starting != pid);
-        let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&pid));
-        let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
-        let main = main_window(pid);
-        for window in remembered.chain(main) {
-            // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
-            if unsafe { IsWindow(Some(window)) }.as_bool() && owner(window) == pid {
-                let _ = unsafe { ShowWindow(window, SW_SHOW) };
+        let mut main = None;
+        for member in members(pid).into_iter().chain([pid]) {
+            STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(starting, _)| *starting != member);
+            let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
+            let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
+            main = main_window(member);
+            for window in remembered.chain(main) {
+                // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
+                if unsafe { IsWindow(Some(window)) }.as_bool() && owner(window) == member {
+                    let _ = unsafe { ShowWindow(window, SW_SHOW) };
+                }
             }
         }
         if let Some(main) = main {
@@ -144,22 +349,31 @@ mod platform {
     }
 
     /// Keep hiding the windows a Studio opened hidden shows while it starts: until `until`, or
-    /// until it is shown or exits.
+    /// until it is shown or exits. A call while one runs for the process does nothing.
     pub fn hide_while_starting(pid: u32, until: Instant) {
+        static LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let starting = || STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        starting().push(pid);
+        // Its own number, so a loop a show ended never ends one a later hide started.
+        let this = (pid, LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        {
+            let mut starting = starting();
+            if starting.iter().any(|(other, _)| *other == pid) {
+                return; // already being hidden
+            }
+            starting.push(this);
+        }
         std::thread::spawn(move || {
             while Instant::now() < until && !exited(pid, Duration::from_millis(100)) {
                 // Checked and hidden under the lock `show` takes first, so a show is never undone.
                 let starting = starting();
-                if !starting.contains(&pid) {
+                if !starting.contains(&this) {
                     break;
                 }
                 // Not remembered: Studio hides most of these itself, and a later show would bring
                 // those back as stray windows.
                 hide(pid, false);
             }
-            starting().retain(|other| *other != pid);
+            starting().retain(|other| *other != this);
         });
     }
 }
@@ -173,6 +387,7 @@ pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
         let pid = platform::launch(target, hidden)?;
         if let Some(pid) = pid.filter(|_| hidden) {
             platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+            platform::watch(pid);
         }
         Ok(pid)
     }
@@ -202,12 +417,31 @@ pub fn hidden(pid: u32) -> Option<bool> {
     }
 }
 
-/// Hide or show this Studio's windows. Errors where that is not supported.
+/// Keep the playtest Studios a hidden Studio starts hidden too, such as after Rojo Manager restarts.
+/// Repeat calls do nothing; off Windows, nothing is hidden.
+pub fn watch(pid: u32) {
+    #[cfg(windows)]
+    platform::watch(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// The Studio whose settings apply to this process: for a multiplayer playtest's server or client,
+/// the hidden Studio that started it; otherwise the process itself.
+pub fn root(pid: u32) -> u32 {
+    #[cfg(windows)]
+    return platform::root(pid);
+    #[cfg(not(windows))]
+    pid
+}
+
+/// Hide or show this Studio's windows, with the playtest Studios it started. Errors where that is
+/// not supported.
 pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         if hide {
-            platform::hide(pid, true)
+            platform::hide_family(pid)
         } else {
             platform::show(pid)
         }

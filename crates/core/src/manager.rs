@@ -1342,6 +1342,9 @@ impl Engine {
             localnet::connection_owner(client, server).filter(|pid| studio_process::is_studio(*pid))
         });
         let hidden = pid.and_then(studio_process::hidden).unwrap_or(false);
+        if let Some(pid) = pid.filter(|_| hidden) {
+            studio_process::watch(pid); // again after a restart of Rojo Manager
+        }
         let foreground = pid.is_some_and(studio_process::foreground);
         let now = Instant::now();
         let (target, previous, accept, idle, outdated) = {
@@ -3139,10 +3142,13 @@ impl ControlHandler for Control {
     }
 
     fn keep_cursor(&self, connection: Option<(u16, u16)>) -> bool {
+        // A multiplayer playtest's server is its own process; the Studio that started it decides.
         let pid = connection
             .and_then(|(client, server)| localnet::connection_owner(client, server))
-            .filter(|pid| studio_process::is_studio(*pid) && studio_process::hidden(*pid) == Some(true));
-        pid.is_some_and(|pid| self.0.keeps_cursor(pid))
+            .filter(|pid| studio_process::is_studio(*pid))
+            .map(studio_process::root)
+            .filter(|root| studio_process::hidden(*root) == Some(true));
+        pid.is_some_and(|root| self.0.keeps_cursor(root))
     }
 
     fn poll_bridge(&self, id: u64, poll: BridgePoll, connection: Option<(u16, u16)>) -> Value {
