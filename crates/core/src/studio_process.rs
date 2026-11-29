@@ -1,6 +1,6 @@
 //! One Roblox Studio process, found through its bridge's connection: open it hidden, show or hide
-//! its windows (with those of the playtest Studios it starts), and end it. Hiding is Windows only;
-//! elsewhere Studio opens visible.
+//! its windows (with those of the playtest Studios it starts), and end it. A hidden Studio is muted
+//! too, unless the mute_hidden setting is off. Hiding is Windows only; elsewhere Studio opens visible.
 
 use std::io;
 use std::path::Path;
@@ -30,6 +30,7 @@ mod platform {
         GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         WaitForSingleObject,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
@@ -49,6 +50,14 @@ mod platform {
     struct Family {
         job: isize,
         members: Vec<u32>,
+        /// Hidden by us and not shown since, so its sound is off.
+        hidden: bool,
+        /// Members shown on their own while it is hidden, which are heard.
+        heard: Vec<u32>,
+        /// The jobs (key, handle) of members watched on their own before this Studio claimed them.
+        /// Windows keeps a process in its first job, so those jobs report here until they empty; a
+        /// job reports only while a handle to it is open.
+        adopted: Vec<(u32, isize)>,
     }
 
     // Job notifications, from winnt.h.
@@ -71,6 +80,31 @@ mod platform {
         let families = families();
         let found = families.iter().flatten().find(|(_, family)| family.members.contains(&pid));
         found.map_or(pid, |(root, _)| *root)
+    }
+
+    /// Whether a process should make no sound: a Studio we hid, or a playtest Studio it started,
+    /// until it is shown. A playtest Studio shown on its own is heard.
+    pub fn muted(pid: u32) -> bool {
+        families().iter().flatten().any(|(root, family)| {
+            family.hidden && (*root == pid || family.members.contains(&pid) && !family.heard.contains(&pid))
+        })
+    }
+
+    /// Mark a Studio we watch, or a playtest Studio of one, as hidden or shown, and mute or unmute
+    /// it to match.
+    fn set_family_hidden(pid: u32, hidden: bool) {
+        if let Some(families) = families().as_mut() {
+            if let Some(family) = families.get_mut(&pid) {
+                family.hidden = hidden;
+                family.heard.clear();
+            } else if let Some(family) = families.values_mut().find(|family| family.members.contains(&pid)) {
+                family.heard.retain(|member| *member != pid);
+                if !hidden {
+                    family.heard.push(pid);
+                }
+            }
+        }
+        crate::studio_sound::sync();
     }
 
     /// The completion port every job reports to, and the thread that waits on it, made on first use.
@@ -122,7 +156,7 @@ mod platform {
             // A playtest already running, as after a restart of Rojo Manager or when a shown Studio is
             // hidden: its Studios join too, so they show and hide with it and report the clients they add.
             // One still loading has no window yet for a hide to find, so it is hidden as it starts.
-            let members = descendants(pid);
+            let (members, mut adopted) = (descendants(pid), Vec::new());
             for member in &members {
                 if let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, *member) {
                     let _ = AssignProcessToJobObject(job, process);
@@ -131,9 +165,16 @@ mod platform {
                 if hidden(*member).is_none() {
                     hide_while_starting(*member, Instant::now() + super::STARTUP);
                 }
+                // Watched on its own first, as when it reached a restarted Rojo Manager before
+                // this Studio did: it belongs to this family alone now.
+                if let Some(own) = families.remove(member) {
+                    adopted.push((*member, own.job));
+                    adopted.extend(own.adopted);
+                }
             }
-            families.insert(pid, Family { job: job.0 as isize, members });
+            families.insert(pid, Family { job: job.0 as isize, members, hidden: true, heard: Vec::new(), adopted });
         }
+        crate::studio_sound::sync();
     }
 
     /// The running Studios a process started, at any depth.
@@ -175,8 +216,21 @@ mod platform {
             if waited.is_err() {
                 return; // the port itself failed
             }
-            let (root, pid) = (key as u32, overlapped as usize as u32);
+            let (key, pid) = (key as u32, overlapped as usize as u32);
+            let owner = |(root, family): (&u32, &Family)| {
+                (*root == key || family.adopted.iter().any(|(adopted, _)| *adopted == key)).then_some(*root)
+            };
+            let root = families().iter().flatten().find_map(owner).unwrap_or(key);
             match message {
+                // An adopted job emptied; the family it reported to lives on.
+                ACTIVE_PROCESS_ZERO if key != root => {
+                    if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
+                        for (_, job) in family.adopted.extract_if(.., |(adopted, _)| *adopted == key) {
+                            // SAFETY: the job handle came from CreateJobObjectW and is closed once.
+                            let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
+                        }
+                    }
+                }
                 NEW_PROCESS if pid != root && super::is_studio(pid) => {
                     // A running Studio `watch` added is reported too; it is not starting.
                     let Some(new) = families().as_mut().and_then(|families| families.get_mut(&root)).map(|family| {
@@ -191,18 +245,24 @@ mod platform {
                     if new && hidden(root) != Some(false) {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
+                    if new {
+                        crate::studio_sound::sync(); // in case its sound started before this
+                    }
                 }
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS if pid != root => {
                     if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
                         family.members.retain(|member| *member != pid);
+                        family.heard.retain(|member| *member != pid);
                     }
                 }
                 // The family ends with its Studio, whose process number may be reused, even when a
                 // process it started (such as an updater relaunching Studio) lives on.
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
                     if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
-                        // SAFETY: the job handle came from CreateJobObjectW and is closed once.
-                        let _ = unsafe { CloseHandle(HANDLE(family.job as *mut _)) };
+                        for job in family.adopted.iter().map(|(_, job)| *job).chain([family.job]) {
+                            // SAFETY: each job handle came from CreateJobObjectW and is closed once.
+                            let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
+                        }
                     }
                 }
                 _ => {}
@@ -307,28 +367,45 @@ mod platform {
             hide(member, true);
         }
         hide(pid, true);
+        set_family_hidden(pid, true);
+    }
+
+    /// The hidden dialogs of a process that still wait for an answer. Studio's dialogs are modal, so
+    /// one that is open has a disabled owner; the closed ones Studio keeps hidden have an enabled one.
+    fn waiting_dialogs(pid: u32) -> Vec<HWND> {
+        // SAFETY: plain queries; a window closed meanwhile reads as unowned or disabled.
+        let enabled = |window: HWND| unsafe { IsWindowEnabled(window) }.as_bool();
+        let waiting = |window: &HWND| {
+            let owned_by = unsafe { GetWindow(*window, GW_OWNER) }.ok().filter(|o| !o.is_invalid());
+            !visible(*window) && enabled(*window) && owned_by.is_some_and(|o| !enabled(o) && owner(o) == pid)
+        };
+        windows_of(pid).into_iter().filter(waiting).collect()
     }
 
     /// Show Studio's main window and the windows `hide` hid, with those of the playtest Studios it
-    /// started, and bring it to the front.
+    /// started, and any dialog of theirs that waits for an answer, and bring it to the front.
     pub fn show(pid: u32) {
-        let mut main = None;
+        let mut front = None;
         for member in members(pid).into_iter().chain([pid]) {
             STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(starting, _)| *starting != member);
             let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
             let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
-            main = main_window(member);
-            for window in remembered.chain(main) {
+            let main = main_window(member);
+            // Hidden while Studio started, which is not remembered, or opened by a hidden window.
+            let dialogs = waiting_dialogs(member);
+            front = dialogs.last().copied().or(main);
+            for window in remembered.chain(main).chain(dialogs) {
                 // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
                 if unsafe { IsWindow(Some(window)) }.as_bool() && owner(window) == member {
                     let _ = unsafe { ShowWindow(window, SW_SHOW) };
                 }
             }
         }
-        if let Some(main) = main {
+        if let Some(front) = front {
             // SAFETY: a plain call; Windows may refuse, which only leaves the window behind others.
-            let _ = unsafe { SetForegroundWindow(main) };
+            let _ = unsafe { SetForegroundWindow(front) };
         }
+        set_family_hidden(pid, false);
     }
 
     /// Whether the user is in one of this process's windows. A hidden window can stay the
@@ -379,8 +456,8 @@ mod platform {
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
-/// window, and its splash and startup dialogs are hidden too. The answer is the process it started,
-/// when Windows says (so not off Windows). Where hiding is not supported, Studio opens visible.
+/// window and is muted, and its splash and startup dialogs are hidden too. The answer is the process
+/// it started, when Windows says (so not off Windows). Where hiding is not supported, Studio opens visible.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     #[cfg(windows)]
     {
@@ -397,6 +474,9 @@ pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
         crate::shell::open(target).map(|()| None)
     }
 }
+
+#[cfg(windows)]
+pub(crate) use platform::muted;
 
 /// Whether hiding Studio's windows is supported here.
 pub const CAN_HIDE: bool = cfg!(windows);
@@ -435,8 +515,8 @@ pub fn root(pid: u32) -> u32 {
     pid
 }
 
-/// Hide or show this Studio's windows, with the playtest Studios it started. Errors where that is
-/// not supported.
+/// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
+/// them. Errors where that is not supported.
 pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
     #[cfg(windows)]
     {

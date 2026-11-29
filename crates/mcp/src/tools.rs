@@ -72,8 +72,8 @@ pub fn specs(settings: Settings) -> Value {
                     as numbered in its version history. Without project."},
                 "connect_rojo": {"type": "boolean", "default": false,
                     "description": "With project: also start its server and connect Rojo"},
-                "hidden": {"type": "boolean", "description": "true opens or hides Studio without a window (Windows \
-                    only), for work the user need not watch, with its multiplayer playtests' windows; false shows \
+                "hidden": {"type": "boolean", "description": "true opens or hides Studio without a window or sound \
+                    (Windows only), for work the user need not watch, with its multiplayer playtests' windows; false shows \
                     it. Omit to leave it as it is."},
                 "idle_close": {"type": "integer", "minimum": 0, "maximum": 10080, "description": "Close this Studio \
                     after this many minutes with nothing happening, losing unsaved changes; 0 for off. For a \
@@ -180,7 +180,7 @@ pub fn specs(settings: Settings) -> Value {
         {
             "name": "app_settings",
             "description": "Rojo Manager's settings: startup, tray, update checks, install buttons, and which Studio \
-                tools agents get. Change them only when the user asks. idle_close, keep_cursor, and beta_updates are read-only \
+                tools agents get. Change them only when the user asks. idle_close, keep_cursor, beta_updates, and mute_hidden are read-only \
                 here.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "changes": {"type": "object", "additionalProperties": {"type": "boolean"},

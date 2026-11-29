@@ -759,6 +759,8 @@ impl Engine {
                 })
                 .collect();
         }
+        #[cfg(windows)]
+        crate::studio_sound::set_enabled(self.settings().mute_hidden);
         self.check_rojo(false);
         let auto_update = self.settings().auto_update;
         self.check_app_update(false, auto_update);
@@ -2725,6 +2727,11 @@ impl Engine {
             startup::set_startup(true, value).map_err(|e| format!("Could not change Windows startup: {e}"))?;
         }
         match key {
+            #[cfg(windows)]
+            "mute_hidden" => {
+                crate::studio_sound::set_enabled(value);
+                self.changed()
+            }
             "app_version_check" | "beta_updates" => self.check_app_update(false, false),
             "version_check" => self.check_rojo(false),
             _ => self.changed(),
