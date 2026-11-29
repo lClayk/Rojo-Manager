@@ -259,6 +259,13 @@ pub fn render(view: &MainView, snapshot: &Snapshot, cx: &mut Context<MainView>) 
         ),
         toggle(snapshot, "app_version_check", "Check for app updates on launch", None, cx),
         toggle(snapshot, "auto_update", "Install updates on launch", Some("The app and the Studio bridge"), cx),
+        toggle(
+            snapshot,
+            "beta_updates",
+            "Beta updates",
+            Some("New versions a day early. Agents cannot change this"),
+            cx,
+        ),
     ]);
 
     let mut agents = plugin_rows(snapshot, cx);

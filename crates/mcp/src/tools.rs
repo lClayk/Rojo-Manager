@@ -180,7 +180,7 @@ pub fn specs(settings: Settings) -> Value {
         {
             "name": "app_settings",
             "description": "Rojo Manager's settings: startup, tray, update checks, install buttons, and which Studio \
-                tools agents get. Change them only when the user asks. idle_close and keep_cursor are read-only \
+                tools agents get. Change them only when the user asks. idle_close, keep_cursor, and beta_updates are read-only \
                 here.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "changes": {"type": "object", "additionalProperties": {"type": "boolean"},
