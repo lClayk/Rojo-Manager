@@ -1,6 +1,6 @@
 //! Hiding Studio on macOS. Each Studio is an app process of its own, hidden the way Cmd+H hides an
 //! app, so all its windows go, dialogs included, and come back together. A hidden Studio's
-//! playtest Studios (the Studio processes it started) are hidden with it.
+//! playtest Studios (the server and clients of its multiplayer playtests) are hidden with it.
 //!
 //! A loop per hidden Studio keeps it hidden: Studio may bring itself forward while it starts, and
 //! a playtest Studio opens visible. Each is hidden again for a while after it (re)starts; a Studio
@@ -10,24 +10,29 @@ use std::collections::HashMap;
 use std::ffi::c_int;
 use std::io;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 
-/// Studios hidden here and not shown since, each kept hidden by its own loop.
-static HIDDEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Studios hidden here and not shown since, each with the number of the loop keeping it hidden.
+/// A loop only hides while its entry is here, checked under this lock, so a show is never undone.
+static HIDDEN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 /// How long a Studio that was already running is hidden again after a hide.
 const SETTLE: Duration = Duration::from_secs(5);
 
-fn hidden_roots() -> MutexGuard<'static, Vec<u32>> {
+fn hidden_roots() -> MutexGuard<'static, Vec<(u32, u64)>> {
     HIDDEN.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Run `f` on the app of a process; None when it is not an app (yet).
+/// Run `f` on the app of a process; None when it is not an app (yet). In a pool of its own, as
+/// the threads that call this are not AppKit's and would otherwise never free what it returns.
 fn with_app<T>(pid: u32, f: impl FnOnce(&NSRunningApplication) -> T) -> Option<T> {
-    NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t).map(|app| f(&app))
+    objc2::rc::autoreleasepool(|_| {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t).map(|app| f(&app))
+    })
 }
 
 /// The running Studios.
@@ -62,9 +67,8 @@ fn arguments(pid: u32) -> Vec<String> {
     parts.map(|part| String::from_utf8_lossy(part).into_owned()).collect()
 }
 
-/// Whether `pid` is a playtest Studio of `root`: started by it, or naming it as the Studio it
-/// edits for, as a multiplayer playtest's server and clients do.
-fn belongs_to(pid: u32, root: u32) -> bool {
+/// Whether `pid` is started, at any depth, by `root`.
+fn descends(pid: u32, root: u32) -> bool {
     let mut parent = Some(pid);
     for _ in 0..16 {
         parent = parent.and_then(crate::localnet::parent_process).filter(|p| *p > 1);
@@ -74,9 +78,22 @@ fn belongs_to(pid: u32, root: u32) -> bool {
             None => break,
         }
     }
+    false
+}
+
+/// Whether `pid` is a playtest Studio of `root`: one naming it as the Studio it edits for, as a
+/// multiplayer playtest's server and clients do, or else one it started for a playtest task. A
+/// Studio opened from another's start page is its child too, but edits a place of its own.
+fn belongs_to(pid: u32, root: u32) -> bool {
     let arguments = arguments(pid);
-    let edits = arguments.iter().position(|a| a.eq_ignore_ascii_case("-editpid")).and_then(|i| arguments.get(i + 1));
-    edits.is_some_and(|edits| edits.parse() == Ok(root))
+    let value = |name: &str| {
+        let at = arguments.iter().position(|a| a.eq_ignore_ascii_case(name))?;
+        arguments.get(at + 1)
+    };
+    if let Some(edits) = value("-editpid") {
+        return edits.parse() == Ok(root);
+    }
+    value("-task").is_some_and(|task| task.starts_with("Start")) && descends(pid, root)
 }
 
 /// The playtest Studios of a Studio.
@@ -84,54 +101,72 @@ fn members(root: u32) -> Vec<u32> {
     studios().into_iter().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
 }
 
-/// Hide an app unless it already is; false when it is not an app (yet) or stayed visible.
-fn hide(pid: u32) -> bool {
-    with_app(pid, |app| app.isHidden() || app.hide()).unwrap_or(false)
+/// Hide an app unless it already is.
+fn hide(pid: u32) {
+    with_app(pid, |app| app.isHidden() || app.hide());
 }
 
-/// Keep a hidden Studio and its playtest Studios hidden until it is shown or exits. Each is
-/// hidden again until `settle` after it starts; a playtest starting resets the Studio's time too,
-/// as starting one may bring it forward.
-fn keep_hidden(root: u32, settle: Duration) {
+/// Keep a hidden Studio and its playtest Studios hidden until it is shown, hidden again (which
+/// starts a new loop), or exits. Each is hidden again until `settle` after it starts; a playtest
+/// starting extends the Studio's time too, as starting one may bring it forward. Checks twice a
+/// second during those times and once a second otherwise, for new playtests.
+fn keep_hidden(this: (u32, u64), settle: Duration) {
+    let root = this.0;
     let mut until = Instant::now() + settle;
+    // When each playtest Studio stops being hidden again. One already running when a restarted
+    // Rojo Manager takes over is not starting.
     let mut seen: HashMap<u32, Instant> = HashMap::new();
-    while hidden_roots().contains(&root) && super::is_studio(root) {
+    if settle.is_zero() {
+        seen.extend(members(root).into_iter().map(|member| (member, until)));
+    }
+    while super::is_studio(root) {
         let now = Instant::now();
-        for member in members(root) {
-            let member_until = *seen.entry(member).or_insert_with(|| {
+        let members = members(root);
+        seen.retain(|member, _| members.contains(member));
+        for member in &members {
+            seen.entry(*member).or_insert_with(|| {
                 until = until.max(now + super::STARTUP);
                 now + super::STARTUP
             });
-            if now < member_until {
-                hide(member);
-            }
+        }
+        let roots = hidden_roots();
+        if !roots.contains(&this) {
+            return; // shown, or a newer hide keeps it
+        }
+        for (member, _) in seen.iter().filter(|(_, member_until)| now < **member_until) {
+            hide(*member);
         }
         match with_app(root, |app| app.isHidden()) {
             Some(false) if now >= until => {
-                show(root); // the user showed it
+                // The user showed it from the Dock, which shows only that app.
+                drop(roots);
+                hidden_roots().retain(|entry| *entry != this);
+                unhide_members(root);
                 return;
             }
-            Some(false) => {
-                hide(root);
-            }
+            Some(false) => hide(root),
             _ => {}
         }
-        std::thread::sleep(Duration::from_millis(500));
+        drop(roots);
+        std::thread::sleep(Duration::from_millis(if now < until { 500 } else { 1000 }));
     }
-    hidden_roots().retain(|hidden| *hidden != root);
+    hidden_roots().retain(|entry| *entry != this);
 }
 
-/// Start keeping a Studio hidden, unless it already is.
-fn keep(root: u32, settle: Duration) {
+/// Start keeping a Studio hidden, as a new loop; with `again` false, only unless one already does.
+fn keep(root: u32, settle: Duration, again: bool) {
+    static LOOPS: AtomicU64 = AtomicU64::new(0);
+    let this = (root, LOOPS.fetch_add(1, Ordering::Relaxed));
     {
         let mut roots = hidden_roots();
-        if roots.contains(&root) {
+        if !again && roots.iter().any(|(hidden, _)| *hidden == root) {
             return;
         }
-        roots.push(root);
+        roots.retain(|(hidden, _)| *hidden != root);
+        roots.push(this);
+        hide(root);
     }
-    hide(root);
-    std::thread::spawn(move || keep_hidden(root, settle));
+    std::thread::spawn(move || keep_hidden(this, settle));
 }
 
 /// Open a file or link; with `hidden`, Studio is hidden as it starts. Answers the Studio process
@@ -141,6 +176,9 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     if !hidden {
         return crate::shell::open(target).map(|()| None);
     }
+    // One at a time, so two launches never take the same new Studio for their own.
+    static LAUNCHING: Mutex<()> = Mutex::new(());
+    let _launching = LAUNCHING.lock().unwrap_or_else(|p| p.into_inner());
     let before = studios();
     // `-j` launches the app hidden; `-g` leaves the app in front where it is.
     let status = Command::new("open").args(["-j", "-g", target]).status()?;
@@ -150,7 +188,7 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Some(pid) = studios().into_iter().find(|pid| !before.contains(pid)) {
-            keep(pid, super::STARTUP);
+            keep(pid, super::STARTUP, true);
             return Ok(Some(pid));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -168,29 +206,43 @@ pub fn hide_family(pid: u32) {
     for member in members(pid) {
         hide(member);
     }
-    keep(pid, SETTLE);
+    keep(pid, SETTLE, true);
 }
 
 /// Keep a Studio that is already hidden that way, as after a restart of Rojo Manager.
 pub fn watch(pid: u32) {
     if root(pid) == pid {
-        keep(pid, Duration::ZERO);
+        keep(pid, Duration::ZERO, false);
     }
 }
 
 /// The Studio a playtest process belongs to: the hidden Studio it was started for, else itself.
 pub fn root(pid: u32) -> u32 {
-    let roots = hidden_roots().clone();
-    roots.into_iter().find(|root| *root != pid && belongs_to(pid, *root)).unwrap_or(pid)
+    let roots: Vec<u32> = hidden_roots().iter().map(|(root, _)| *root).collect();
+    if roots.contains(&pid) {
+        return pid;
+    }
+    roots.into_iter().find(|root| belongs_to(pid, *root)).unwrap_or(pid)
+}
+
+fn unhide_members(root: u32) {
+    for member in members(root) {
+        with_app(member, |app| app.unhide());
+    }
 }
 
 /// Show a Studio and its playtest Studios, and bring it to the front.
 pub fn show(pid: u32) {
-    hidden_roots().retain(|hidden| *hidden != pid);
-    for member in members(pid) {
-        with_app(member, |app| app.unhide());
-    }
-    with_app(pid, |app| app.unhide() && app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows));
+    hidden_roots().retain(|(hidden, _)| *hidden != pid);
+    unhide_members(pid);
+    with_app(pid, |app| {
+        app.unhide();
+        // Rojo Manager is not the active app, so it asks to take over from the one that is.
+        #[allow(deprecated)]
+        let options = NSApplicationActivationOptions::ActivateAllWindows
+            | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        app.activateWithOptions(options)
+    });
 }
 
 /// Whether the user is in this Studio: the active app, and not hidden.

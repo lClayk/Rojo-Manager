@@ -4,23 +4,27 @@
 //!
 //! Windows saves each mute as it is set and starts every new Studio session with the last one set
 //! on any Studio. So while that was a hidden Studio's mute, a marker file says so, and a new Studio
-//! that should be heard is unmuted as it starts, even after Rojo Manager restarts.
+//! that should be heard is unmuted as it starts, or, for one started while Rojo Manager was
+//! closed, as Rojo Manager starts.
 //!
 //! One thread holds the audio objects and waits for `sync` calls; Windows reports new audio
-//! sessions, such as a playtest client's, to the callback below. It starts when a Studio is first
-//! hidden.
+//! sessions, such as a playtest client's, and speakers coming and going to the callbacks below. It
+//! starts when a Studio is first hidden.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender,
+    AudioSessionStateExpired, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+    eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-use windows::core::{Interface, Ref, Result, implement};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::core::{Interface, PCWSTR, Ref, Result, implement};
 
 /// The processes whose sessions are muted here.
 static MUTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -42,9 +46,13 @@ pub fn sync() {
         let (send, receive) = channel();
         std::thread::spawn(move || {
             // SAFETY: COM is set up once for this thread, which keeps every audio object it makes.
-            let Ok(managers) = (unsafe { start() }) else { return };
+            let Ok(mut speakers) = (unsafe { Speakers::start() }) else { return };
+            // The first pass also settles Studios that started while Rojo Manager was closed.
+            let mut first = true;
             for () in receive {
-                apply(&managers);
+                speakers.refresh();
+                apply(&speakers.managers, first);
+                first = false;
             }
         });
         send
@@ -78,24 +86,63 @@ fn set_last(mute: bool) {
     };
 }
 
-/// The session managers of the speakers active now, each reporting new sessions.
-unsafe fn start() -> Result<Vec<IAudioSessionManager2>> {
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let devices = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?
-            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let created: IAudioSessionNotification = Creations.into();
-        let mut managers = Vec::new();
-        for index in 0..devices.GetCount()? {
-            let Ok(manager) = devices.Item(index)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                continue;
-            };
-            // Windows reports new sessions only to a manager whose sessions were listed once.
-            let _ = manager.GetSessionEnumerator();
-            let _ = manager.RegisterSessionNotification(&created);
-            managers.push(manager);
+/// The session managers of the active speakers, by device, each reporting new sessions.
+struct Speakers {
+    devices: IMMDeviceEnumerator,
+    created: IAudioSessionNotification,
+    /// Registered with `devices`, which does not keep it alive.
+    _changes: IMMNotificationClient,
+    managers: Vec<(String, IAudioSessionManager2)>,
+}
+
+impl Speakers {
+    unsafe fn start() -> Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let devices = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let changes: IMMNotificationClient = Changes.into();
+            devices.RegisterEndpointNotificationCallback(&changes)?;
+            Ok(Speakers { devices, created: Creations.into(), _changes: changes, managers: Vec::new() })
         }
-        Ok(managers)
+    }
+
+    /// Watch the speakers that became active since the last call, such as headphones plugged in,
+    /// and let go of those that are gone.
+    fn refresh(&mut self) {
+        // SAFETY: plain COM calls on live objects of this thread.
+        unsafe {
+            let Ok(active) = self.devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return };
+            let mut managers = Vec::new();
+            for index in 0..active.GetCount().unwrap_or(0) {
+                let Some((id, device)) = active.Item(index).ok().and_then(|device| Some((device_id(&device)?, device)))
+                else {
+                    continue;
+                };
+                if let Some(at) = self.managers.iter().position(|(known, _)| *known == id) {
+                    managers.push(self.managers.swap_remove(at));
+                    continue;
+                }
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                // Windows reports new sessions only to a manager whose sessions were listed once.
+                let _ = manager.GetSessionEnumerator();
+                let _ = manager.RegisterSessionNotification(&self.created);
+                managers.push((id, manager));
+            }
+            for (_, gone) in std::mem::replace(&mut self.managers, managers) {
+                let _ = gone.UnregisterSessionNotification(&self.created);
+            }
+        }
+    }
+}
+
+/// A speaker's ID.
+fn device_id(device: &IMMDevice) -> Option<String> {
+    // SAFETY: GetId hands over a string Windows allocated, read once and freed here.
+    unsafe {
+        let id = device.GetId().ok()?;
+        let text = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const _));
+        text
     }
 }
 
@@ -129,27 +176,36 @@ fn settle(session: &IAudioSessionControl, pid: u32, quiet: bool, muted: &mut Vec
     ((muted.contains(&pid) || inherited) && set_mute(session, false)).then_some(false)
 }
 
-/// Mute or unmute every session to match its process.
-fn apply(managers: &[IAudioSessionManager2]) {
+/// Mute or unmute every session to match its process; with `new`, Studio sessions start with the
+/// last mute set on any Studio, as in `settle`.
+fn apply(managers: &[(String, IAudioSessionManager2)], new: bool) {
     let mut muted = MUTED.lock().unwrap_or_else(|p| p.into_inner());
     let mut created = CREATED.lock().unwrap_or_else(|p| p.into_inner());
-    created.retain(|session| process(&session.0).is_ok_and(crate::studio_process::is_studio));
+    created.retain(|session| live(&session.0));
     let created = created.iter().map(|session| session.0.clone());
     let (mut kept, mut last) = (Vec::new(), None);
-    for session in managers.iter().flat_map(sessions).chain(created) {
+    for session in managers.iter().flat_map(|(_, manager)| sessions(manager)).chain(created) {
         let Ok(pid) = process(&session) else { continue };
         // Judged once, so a Studio shown meanwhile stays ours for the sync that show queues.
         let quiet = quiet(pid);
         if quiet {
             kept.push(pid);
         }
-        last = settle(&session, pid, quiet, &mut muted, false).or(last);
+        last = settle(&session, pid, quiet, &mut muted, new).or(last);
     }
     // Unmuted now, or exited with their sessions.
     muted.retain(|pid| kept.contains(pid));
     if let Some(mute) = last {
         set_last(mute);
     }
+}
+
+/// Whether a session Windows reported as new is still worth keeping: its Studio runs and it was
+/// not closed for good.
+fn live(session: &IAudioSessionControl) -> bool {
+    // SAFETY: a plain COM call on a live session.
+    let expired = unsafe { session.GetState() }.is_ok_and(|state| state == AudioSessionStateExpired);
+    !expired && process(session).is_ok_and(crate::studio_process::is_studio)
 }
 
 /// A manager's sessions, live or not yet playing.
@@ -175,12 +231,40 @@ impl IAudioSessionNotification_Impl for Creations_Impl {
         let Ok(pid) = process(session) else { return Ok(()) };
         if crate::studio_process::is_studio(pid) {
             let mut created = CREATED.lock().unwrap_or_else(|p| p.into_inner());
-            created.retain(|session| process(&session.0).is_ok_and(crate::studio_process::is_studio));
+            created.retain(|session| live(&session.0));
             created.push(Created(session.clone()));
         }
         if let Some(mute) = settle(session, pid, quiet(pid), &mut muted, true) {
             set_last(mute);
         }
+        Ok(())
+    }
+}
+
+/// Told by Windows of speakers coming and going, on a thread of its own: a sync starts watching
+/// a new one, so a hidden Studio stays silent on it.
+#[implement(IMMNotificationClient)]
+struct Changes;
+
+impl IMMNotificationClient_Impl for Changes_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        sync();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
         Ok(())
     }
 }

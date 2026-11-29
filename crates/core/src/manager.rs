@@ -1659,7 +1659,9 @@ impl Engine {
     /// setting, with the choice of the agent that opened it when the setting leaves it to agents.
     pub fn keeps_cursor(&self, pid: u32) -> bool {
         let state = self.lock();
-        let agent = state.bridges.values().find(|report| report.pid == Some(pid)).and_then(|r| r.keep_cursor);
+        // The newest report, as a reloaded plugin leaves its old one for a while.
+        let report = state.bridges.values().filter(|report| report.pid == Some(pid)).max_by_key(|r| r.seen);
+        let agent = report.and_then(|report| report.keep_cursor);
         state.config.settings.keep_cursor.keeps(agent)
     }
 

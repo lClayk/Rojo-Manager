@@ -117,7 +117,8 @@ pub fn specs(settings: Settings) -> Value {
                     \"lane B\""},
                 "hidden": {"type": "boolean", "description": "For create: as in open_place"},
                 "idle_close": {"type": "integer", "minimum": 0, "maximum": 10080, "description": "For create: as \
-                    in open_place; the lane stays"}}},
+                    in open_place; the lane stays"},
+                "keep_cursor": {"type": "boolean", "description": "For create: as in open_place"}}},
         },
         {
             "name": "server_logs",
