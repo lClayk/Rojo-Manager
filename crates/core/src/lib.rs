@@ -17,6 +17,8 @@ pub mod startup;
 pub mod studio;
 pub mod studio_link;
 pub mod studio_process;
+#[cfg(windows)]
+pub mod studio_sound;
 pub mod tooling;
 pub mod updates;
 

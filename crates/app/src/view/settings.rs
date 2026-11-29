@@ -5,6 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rojo_manager_core::config::KeepCursor;
 use rojo_manager_core::manager::Snapshot;
+use rojo_manager_core::studio_process;
 use rojo_manager_core::tooling::{Job, RojoState, StudioPlugin};
 use rojo_manager_core::updates::UpdateState;
 
@@ -271,6 +272,10 @@ pub fn render(view: &MainView, snapshot: &Snapshot, cx: &mut Context<MainView>) 
     let mut agents = plugin_rows(snapshot, cx);
     agents.extend(tool_toggles(snapshot, cx));
     agents.push(keep_cursor_row(snapshot, cx));
+    if studio_process::CAN_HIDE {
+        let hint = Some("With its playtests, until it is shown. Agents cannot change this");
+        agents.push(toggle(snapshot, "mute_hidden", "Mute hidden Studio", hint, cx));
+    }
     let setup = |key: &'static str, label: &'static str, agent: Agent| {
         let label = if view.adding == Some(key) { "Adding…" } else { view.flashed(key).unwrap_or(label) };
         Button::new(key)

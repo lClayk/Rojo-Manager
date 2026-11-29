@@ -5885,6 +5885,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "ureq",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "zip",
 ]
 
