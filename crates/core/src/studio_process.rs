@@ -192,12 +192,14 @@ mod platform {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
                 }
-                EXIT_PROCESS | ABNORMAL_EXIT_PROCESS => {
+                EXIT_PROCESS | ABNORMAL_EXIT_PROCESS if pid != root => {
                     if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
                         family.members.retain(|member| *member != pid);
                     }
                 }
-                ACTIVE_PROCESS_ZERO => {
+                // The family ends with its Studio, whose process number may be reused, even when a
+                // process it started (such as an updater relaunching Studio) lives on.
+                EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
                     if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
                         // SAFETY: the job handle came from CreateJobObjectW and is closed once.
                         let _ = unsafe { CloseHandle(HANDLE(family.job as *mut _)) };
