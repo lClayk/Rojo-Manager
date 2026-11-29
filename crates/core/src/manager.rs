@@ -1817,11 +1817,23 @@ impl Engine {
         let mut guard = self.lock();
         let state = &mut *guard;
         let name = output.place_name.filter(|name| output.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-        // A Studio that prints is in use, such as one running a playtest.
+        // A Studio that prints is in use, such as one running a playtest. Lines go under the place of
+        // the window that printed them: a playtest of a place file names its place Game, not the file.
         let now = Instant::now();
-        let place = state.bridges.values_mut().filter(|r| r.place_id == output.place_id && r.place_name == name);
-        place.filter(|report| studio.is_none() || report.pid == studio).for_each(|report| report.active = now);
-        let buffer = state.output.entry((output.place_id, name)).or_default();
+        let window = studio.and_then(|pid| state.bridges.values_mut().find(|report| report.pid == Some(pid)));
+        let key = match window {
+            Some(report) => {
+                report.active = now;
+                (report.place_id, report.place_name.clone())
+            }
+            None => {
+                let place =
+                    state.bridges.values_mut().filter(|r| r.place_id == output.place_id && r.place_name == name);
+                place.for_each(|report| report.active = now);
+                (output.place_id, name)
+            }
+        };
+        let buffer = state.output.entry(key).or_default();
         for line in output.lines {
             let mut text = line.text;
             if let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT) {
@@ -1860,7 +1872,7 @@ impl Engine {
             ));
         }
         // Another window of the same place, or one closed before this opened it, printed the rest.
-        let own = |line: &&OutputLine| line.studio.is_none() || report.pid.is_none() || line.studio == report.pid;
+        let own = |line: &&OutputLine| line.studio.is_none() || line.studio == report.pid;
         let lines: Vec<&OutputLine> =
             buffer.into_iter().flatten().filter(|line| line.seq > since && line.kind >= level).filter(own).collect();
         let next = buffer.and_then(VecDeque::back).map_or(since, |line| line.seq.max(since));
@@ -3117,10 +3129,15 @@ impl ControlHandler for Control {
     }
 
     fn report_output(&self, output: StudioOutput, connection: Option<(u16, u16)>) {
+        // Edit mode prints from the edit Studio itself; a multiplayer playtest's server is a process
+        // that Studio started.
         let studio = connection
             .and_then(|(client, server)| localnet::connection_owner(client, server))
             .filter(|pid| studio_process::is_studio(*pid))
-            .map(studio_process::edit_studio);
+            .map(|pid| match output.context {
+                OutputContext::Server => studio_process::edit_studio(pid),
+                OutputContext::Edit => pid,
+            });
         self.0.report_output(output, studio);
     }
 
@@ -3474,6 +3491,12 @@ mod tests {
         print("second", 44);
         assert_eq!(texts(engine.studio_output("1", 5, OutputKind::Output, 100).unwrap()), ["first"]);
         assert_eq!(texts(engine.studio_output("4", 5, OutputKind::Output, 100).unwrap()), ["second"]);
+        // A playtest of a place file calls its place Game; its lines still reach the window's place.
+        engine.lock().bridges.get_mut(&3).unwrap().pid = Some(33);
+        let lines = vec![line("playtest", OutputKind::Output)];
+        let game = StudioOutput { place_id: 0, place_name: Some("Game".into()), context: OutputContext::Server, lines };
+        engine.report_output(game, Some(33));
+        assert_eq!(texts(engine.studio_output("3", 0, OutputKind::Output, 100).unwrap()), ["lane", "playtest"]);
     }
 
     #[test]
