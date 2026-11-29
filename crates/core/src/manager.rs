@@ -454,6 +454,9 @@ pub struct OutputLine {
     /// Readers get `next` instead.
     #[serde(skip)]
     pub seq: u64,
+    /// The edit Studio whose window printed it, or whose playtest did, when its process is known.
+    #[serde(skip)]
+    pub studio: Option<u32>,
     pub context: OutputContext,
     pub kind: OutputKind,
     pub text: String,
@@ -1160,13 +1163,19 @@ impl Engine {
         self.changed();
     }
 
-    /// Disconnect Rojo in the Studio connected to the project's server, so stopping the server does
-    /// not leave Rojo there in Error. Answers that Studio, for a restart to reconnect.
+    /// Disconnect Rojo in the Studio connected to the project's server, or waiting for its first sync
+    /// to be confirmed, so stopping the server does not leave Rojo there in Error or asking about the
+    /// old server. Answers that Studio, for a restart to reconnect.
     fn disconnect_studio(&self, name: &str) -> Option<u64> {
         let state = self.lock();
         let port = state.port(name).ok()?;
         let live = state.bridges.iter().filter(|(id, report)| self.bridge_live(**id, report));
-        let studio = live.clone().find(|(_, report)| report.port == port).map(|(id, _)| *id)?;
+        let connected = live.clone().find(|(_, report)| report.port == port).map(|(id, _)| *id);
+        let confirming = || {
+            let pending = state.pending_sync(state.config.project(name)?)?;
+            pending.instance.parse().ok()
+        };
+        let studio = connected.or_else(confirming)?;
         drop(state);
         self.link.run(studio, "disconnect", json!({}), Duration::from_secs(5)).ok().map(|_| studio)
     }
@@ -1802,16 +1811,57 @@ impl Engine {
         self.studio_command(instance, action, json!({})).map(|_| ()).map_err(|error| error.message)
     }
 
-    /// Keep new lines of a place's Output; the oldest go past OUTPUT_CAP.
-    pub fn report_output(&self, output: StudioOutput) {
+    /// The Studio window a playtest's server process belongs to: the nearest of it and its parents
+    /// that a bridge reports from. A solo playtest's server runs in the window's own process, and a
+    /// multiplayer one is started by it; a window opened from another one's start page is that
+    /// one's child, so the climb stops at the first window. Else the process itself.
+    fn window_process(&self, pid: u32) -> u32 {
+        let reported = |process: u32| self.lock().bridges.values().any(|report| report.pid == Some(process));
+        let mut current = pid;
+        // A few steps at most: a reused process number must not lead around in circles.
+        for _ in 0..4 {
+            if reported(current) {
+                return current;
+            }
+            let parent = localnet::parent_process(current);
+            match parent.filter(|parent| *parent != current && studio_process::is_studio(*parent)) {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        pid
+    }
+
+    /// Keep new lines of a place's Output, from the edit Studio `studio` when its process is known;
+    /// the oldest go past OUTPUT_CAP.
+    pub fn report_output(&self, output: StudioOutput, studio: Option<u32>) {
         let mut guard = self.lock();
         let state = &mut *guard;
         let name = output.place_name.filter(|name| output.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-        // A Studio that prints is in use, such as one running a playtest.
+        // A Studio that prints is in use, such as one running a playtest. A playtest's server names a
+        // place file's place Game, not the file, so its lines go under the place of its window.
         let now = Instant::now();
-        let place = state.bridges.values_mut().filter(|r| r.place_id == output.place_id && r.place_name == name);
-        place.for_each(|report| report.active = now);
-        let buffer = state.output.entry((output.place_id, name)).or_default();
+        let window = studio.and_then(|pid| {
+            let mut live = state.bridges.iter_mut().filter(|(id, report)| self.bridge_live(**id, report));
+            live.find(|(_, report)| report.pid == Some(pid)).map(|(_, report)| report)
+        });
+        let key = match window {
+            Some(report) if matches!(output.context, OutputContext::Server) => {
+                report.active = now;
+                (report.place_id, report.place_name.clone())
+            }
+            Some(report) => {
+                report.active = now;
+                (output.place_id, name)
+            }
+            None => {
+                let place =
+                    state.bridges.values_mut().filter(|r| r.place_id == output.place_id && r.place_name == name);
+                place.for_each(|report| report.active = now);
+                (output.place_id, name)
+            }
+        };
+        let buffer = state.output.entry(key).or_default();
         for line in output.lines {
             let mut text = line.text;
             if let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT) {
@@ -1821,7 +1871,8 @@ impl Engine {
             if buffer.len() == OUTPUT_CAP {
                 buffer.pop_front();
             }
-            buffer.push_back(OutputLine { seq: state.output_seq, context: output.context, kind: line.kind, text });
+            let seq = state.output_seq;
+            buffer.push_back(OutputLine { seq, studio, context: output.context, kind: line.kind, text });
         }
     }
 
@@ -1848,8 +1899,10 @@ impl Engine {
                 409,
             ));
         }
+        // Another window of the same place, or one closed before this opened it, printed the rest.
+        let own = |line: &&OutputLine| line.studio.is_none() || line.studio == report.pid;
         let lines: Vec<&OutputLine> =
-            buffer.into_iter().flatten().filter(|line| line.seq > since && line.kind >= level).collect();
+            buffer.into_iter().flatten().filter(|line| line.seq > since && line.kind >= level).filter(own).collect();
         let next = buffer.and_then(VecDeque::back).map_or(since, |line| line.seq.max(since));
         Ok(json!({ "lines": &lines[lines.len().saturating_sub(count)..], "next": next }))
     }
@@ -3103,8 +3156,15 @@ impl ControlHandler for Control {
         self.0.report_studio_rojo_plugins(count);
     }
 
-    fn report_output(&self, output: StudioOutput) {
-        self.0.report_output(output);
+    fn report_output(&self, output: StudioOutput, connection: Option<(u16, u16)>) {
+        let studio = connection
+            .and_then(|(client, server)| localnet::connection_owner(client, server))
+            .filter(|pid| studio_process::is_studio(*pid))
+            .map(|pid| match output.context {
+                OutputContext::Server => self.0.window_process(pid),
+                OutputContext::Edit => pid,
+            });
+        self.0.report_output(output, studio);
     }
 
     fn settings(&self, changes: Option<&Map<String, Value>>) -> Result<Value, ControlError> {
@@ -3228,7 +3288,9 @@ impl ControlHandler for Control {
         let target = match (body.get("file"), body.get("baseplate"), id("placeId"), id("universeId")) {
             (Some(file), None, None, None) => {
                 let path = PathBuf::from(file.as_str().unwrap_or_default());
-                let place = path.extension().is_some_and(|ext| ext == "rbxl" || ext == "rbxlx");
+                let place = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx"));
                 if !path.is_absolute() || !place || !path.is_file() {
                     return Err(ControlError::new(
                         format!("No .rbxl or .rbxlx file at {}. Pass an absolute path.", path.display()),
@@ -3396,28 +3458,37 @@ mod tests {
         report(2, 200, None, json!({"bridge": OUTPUT_BRIDGE - 1}));
         report(3, 0, Some("Lane-1.rbxl"), json!({"bridge": OUTPUT_BRIDGE}));
         let line = |text: &str, kind| crate::control::OutputReport { text: text.into(), kind };
-        engine.report_output(StudioOutput {
-            place_id: 0,
-            place_name: Some("Lane-2.rbxl".into()),
-            context: OutputContext::Edit,
-            lines: vec![line("other lane", OutputKind::Output)],
-        });
-        engine.report_output(StudioOutput {
-            place_id: 0,
-            place_name: Some("Lane-1.rbxl".into()),
-            context: OutputContext::Edit,
-            lines: vec![line("lane", OutputKind::Output)],
-        });
-        engine.report_output(StudioOutput {
-            place_id: 100,
-            place_name: None,
-            context: OutputContext::Server,
-            lines: vec![
-                line("hi", OutputKind::Output),
-                line("careful", OutputKind::Warning),
-                line("boom", OutputKind::Error),
-            ],
-        });
+        engine.report_output(
+            StudioOutput {
+                place_id: 0,
+                place_name: Some("Lane-2.rbxl".into()),
+                context: OutputContext::Edit,
+                lines: vec![line("other lane", OutputKind::Output)],
+            },
+            None,
+        );
+        engine.report_output(
+            StudioOutput {
+                place_id: 0,
+                place_name: Some("Lane-1.rbxl".into()),
+                context: OutputContext::Edit,
+                lines: vec![line("lane", OutputKind::Output)],
+            },
+            None,
+        );
+        engine.report_output(
+            StudioOutput {
+                place_id: 100,
+                place_name: None,
+                context: OutputContext::Server,
+                lines: vec![
+                    line("hi", OutputKind::Output),
+                    line("careful", OutputKind::Warning),
+                    line("boom", OutputKind::Error),
+                ],
+            },
+            None,
+        );
         let read = |since, level, count| engine.studio_output("1", since, level, count).unwrap();
         let texts = |value: Value| -> Vec<String> {
             value["lines"].as_array().unwrap().iter().map(|line| line["text"].as_str().unwrap().into()).collect()
@@ -3431,6 +3502,27 @@ mod tests {
         assert_eq!(texts(engine.studio_output("3", 0, OutputKind::Output, 100).unwrap()), ["lane"]);
         assert_eq!(engine.studio_output("2", 0, OutputKind::Output, 100).unwrap_err().status, 409);
         assert_eq!(engine.studio_output("9", 0, OutputKind::Output, 100).unwrap_err().status, 404);
+        // Each window of a place reads what it printed, not another window's lines, nor those of a
+        // Studio closed before it opened the place.
+        report(4, 100, None, json!({"bridge": OUTPUT_BRIDGE}));
+        engine.lock().bridges.get_mut(&1).unwrap().pid = Some(11);
+        engine.lock().bridges.get_mut(&4).unwrap().pid = Some(44);
+        let print = |text: &str, studio| {
+            let lines = vec![line(text, OutputKind::Output)];
+            let output = StudioOutput { place_id: 100, place_name: None, context: OutputContext::Edit, lines };
+            engine.report_output(output, Some(studio));
+        };
+        print("closed window", 7);
+        print("first", 11);
+        print("second", 44);
+        assert_eq!(texts(engine.studio_output("1", 5, OutputKind::Output, 100).unwrap()), ["first"]);
+        assert_eq!(texts(engine.studio_output("4", 5, OutputKind::Output, 100).unwrap()), ["second"]);
+        // A playtest of a place file calls its place Game; its lines still reach the window's place.
+        engine.lock().bridges.get_mut(&3).unwrap().pid = Some(33);
+        let lines = vec![line("playtest", OutputKind::Output)];
+        let game = StudioOutput { place_id: 0, place_name: Some("Game".into()), context: OutputContext::Server, lines };
+        engine.report_output(game, Some(33));
+        assert_eq!(texts(engine.studio_output("3", 0, OutputKind::Output, 100).unwrap()), ["lane", "playtest"]);
     }
 
     #[test]

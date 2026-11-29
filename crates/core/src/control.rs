@@ -70,7 +70,7 @@ impl std::fmt::Display for ControlError {
 /// - GET  /rojo-plugins/<count>      report_rojo_plugins(count) (AutoConnectServer, no token)
 /// - POST /bridge/<id>               poll_bridge(id, body, connection) (AutoConnectServer, no token)
 /// - GET  /keep-cursor               {"keep": keep_cursor(connection)} (AutoConnectServer, no token)
-/// - POST /output                    report_output(body) (AutoConnectServer, no token)
+/// - POST /output                    report_output(body, connection) (AutoConnectServer, no token)
 /// - POST /backup                    save_backup(body) (AutoConnectServer, no token)
 /// - POST /capture/<id>              save_capture(id, body's data) (AutoConnectServer, no token)
 ///
@@ -98,7 +98,8 @@ pub trait ControlHandler: Send + Sync + 'static {
     /// command named.
     fn save_capture(&self, id: u64, data: String);
     /// New lines of Studio's Output from a bridge.
-    fn report_output(&self, output: StudioOutput);
+    /// `connection` names the Studio process that sent it, as for a poll.
+    fn report_output(&self, output: StudioOutput, connection: Option<(u16, u16)>);
     /// {"bridge", "instances"}: whether the bridge is installed and the Studio windows it reports from;
     /// or runs one command ({"action", ...}) in one of them and returns its result.
     fn studio(&self, command: Option<(&str, &Map<String, Value>)>) -> Result<Value, ControlError>;
@@ -267,7 +268,7 @@ impl AutoConnectServer {
                     });
                     match output {
                         Ok(output) => {
-                            handler.report_output(output);
+                            handler.report_output(output, connection);
                             (200, json!({}))
                         }
                         Err(error) => (error.status, json!({ "error": error.message })),
@@ -319,9 +320,10 @@ impl AutoConnectServer {
     }
 }
 
-/// Worker threads of the control API. Handlers may block (a Rojo start, a Studio command), so a few
-/// run at once.
-const WORKERS: usize = 4;
+/// Worker threads of the control API. Handlers may block (a Rojo start, a Studio command, a lane
+/// build) for up to minutes, and several agents can each run one, so there are enough that a quick
+/// read still gets through. Idle ones only wait.
+const WORKERS: usize = 16;
 
 /// A tiny_http server answering every request with JSON from `answer` on worker threads.
 struct Served {
@@ -614,7 +616,7 @@ mod tests {
             owner == Some(std::process::id())
         }
 
-        fn report_output(&self, output: StudioOutput) {
+        fn report_output(&self, output: StudioOutput, _connection: Option<(u16, u16)>) {
             let lines: Vec<(&str, OutputKind)> = output.lines.iter().map(|l| (l.text.as_str(), l.kind)).collect();
             self.calls.lock().unwrap().push(json!(["output", output.place_id, output.context, lines]));
         }
