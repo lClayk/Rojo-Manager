@@ -52,6 +52,8 @@ mod platform {
         members: Vec<u32>,
         /// Hidden by us and not shown since, so its sound is off.
         hidden: bool,
+        /// Members shown on their own while it is hidden, which are heard.
+        heard: Vec<u32>,
     }
 
     // Job notifications, from winnt.h.
@@ -77,17 +79,26 @@ mod platform {
     }
 
     /// Whether a process should make no sound: a Studio we hid, or a playtest Studio it started,
-    /// until it is shown.
+    /// until it is shown. A playtest Studio shown on its own is heard.
     pub fn muted(pid: u32) -> bool {
-        let families = families();
-        let mut families = families.iter().flatten();
-        families.any(|(root, family)| family.hidden && (*root == pid || family.members.contains(&pid)))
+        families().iter().flatten().any(|(root, family)| {
+            family.hidden && (*root == pid || family.members.contains(&pid) && !family.heard.contains(&pid))
+        })
     }
 
-    /// Mark a Studio we watch as hidden or shown, and mute or unmute it to match.
+    /// Mark a Studio we watch, or a playtest Studio of one, as hidden or shown, and mute or unmute
+    /// it to match.
     fn set_family_hidden(pid: u32, hidden: bool) {
-        if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&pid)) {
-            family.hidden = hidden;
+        if let Some(families) = families().as_mut() {
+            if let Some(family) = families.get_mut(&pid) {
+                family.hidden = hidden;
+                family.heard.clear();
+            } else if let Some(family) = families.values_mut().find(|family| family.members.contains(&pid)) {
+                family.heard.retain(|member| *member != pid);
+                if !hidden {
+                    family.heard.push(pid);
+                }
+            }
         }
         crate::studio_sound::sync();
     }
@@ -150,8 +161,13 @@ mod platform {
                 if hidden(*member).is_none() {
                     hide_while_starting(*member, Instant::now() + super::STARTUP);
                 }
+                // Watched on its own first, as when it reached a restarted Rojo Manager before
+                // this Studio did: it belongs to this family alone now.
+                if let Some(own) = families.remove(member) {
+                    let _ = CloseHandle(HANDLE(own.job as *mut _));
+                }
             }
-            families.insert(pid, Family { job: job.0 as isize, members, hidden: true });
+            families.insert(pid, Family { job: job.0 as isize, members, hidden: true, heard: Vec::new() });
         }
         crate::studio_sound::sync();
     }
@@ -195,7 +211,9 @@ mod platform {
             if waited.is_err() {
                 return; // the port itself failed
             }
-            let (root, pid) = (key as u32, overlapped as usize as u32);
+            // A Studio watched on its own before its root claimed it still reports under its own
+            // key, as Windows keeps it in its first job; it is handled as part of its root's family.
+            let (root, pid) = (root(key as u32), overlapped as usize as u32);
             match message {
                 NEW_PROCESS if pid != root && super::is_studio(pid) => {
                     // A running Studio `watch` added is reported too; it is not starting.
@@ -211,10 +229,14 @@ mod platform {
                     if new && hidden(root) != Some(false) {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
+                    if new {
+                        crate::studio_sound::sync(); // in case its sound started before this
+                    }
                 }
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS if pid != root => {
                     if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
                         family.members.retain(|member| *member != pid);
+                        family.heard.retain(|member| *member != pid);
                     }
                 }
                 // The family ends with its Studio, whose process number may be reused, even when a

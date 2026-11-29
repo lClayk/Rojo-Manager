@@ -6,8 +6,9 @@
 //! on any Studio. So while that was a hidden Studio's mute, a marker file says so, and a new Studio
 //! that should be heard is unmuted as it starts, even after Rojo Manager restarts.
 //!
-//! One thread holds the audio objects and waits for work: a `sync` call, or Windows reporting a new
-//! audio session, such as a playtest client's. It starts when a Studio is first hidden.
+//! One thread holds the audio objects and waits for `sync` calls; Windows reports new audio
+//! sessions, such as a playtest client's, to the callback below. It starts when a Studio is first
+//! hidden.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,14 @@ use windows::core::{Interface, Ref, Result, implement};
 
 /// The processes whose sessions are muted here.
 static MUTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Studio sessions Windows reported as new. Its list of sessions may never include them, so they
+/// are kept here until their process exits.
+static CREATED: Mutex<Vec<Created>> = Mutex::new(Vec::new());
+
+struct Created(IAudioSessionControl);
+// SAFETY: audio objects are free-threaded among multithreaded-apartment threads, which are the only
+// ones that use them: the audio thread and Windows' callback threads.
+unsafe impl Send for Created {}
 /// The mute_hidden setting.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -75,7 +84,7 @@ unsafe fn start() -> Result<Vec<IAudioSessionManager2>> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let devices = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let created: IAudioSessionNotification = Created.into();
+        let created: IAudioSessionNotification = Creations.into();
         let mut managers = Vec::new();
         for index in 0..devices.GetCount()? {
             let Ok(manager) = devices.Item(index)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
@@ -105,22 +114,39 @@ fn set_mute(session: &IAudioSessionControl, mute: bool) -> bool {
     }
 }
 
+/// Mute or unmute one session to match its process, with MUTED held; answers the mute it set, if
+/// it changed one. A `new` session starts with the last mute set on any Studio.
+fn settle(session: &IAudioSessionControl, pid: u32, quiet: bool, muted: &mut Vec<u32>, new: bool) -> Option<bool> {
+    if quiet {
+        let changed = set_mute(session, true);
+        // One muted already is ours only when that came from a hidden Studio's mute.
+        if (changed || marker().exists()) && !muted.contains(&pid) {
+            muted.push(pid);
+        }
+        return changed.then_some(true);
+    }
+    let inherited = new && marker().exists() && crate::studio_process::is_studio(pid);
+    ((muted.contains(&pid) || inherited) && set_mute(session, false)).then_some(false)
+}
+
 /// Mute or unmute every session to match its process.
 fn apply(managers: &[IAudioSessionManager2]) {
     let mut muted = MUTED.lock().unwrap_or_else(|p| p.into_inner());
-    let (mut still, mut last) = (Vec::new(), None);
-    for session in managers.iter().flat_map(sessions) {
+    let mut created = CREATED.lock().unwrap_or_else(|p| p.into_inner());
+    created.retain(|session| process(&session.0).is_ok_and(crate::studio_process::is_studio));
+    let created = created.iter().map(|session| session.0.clone());
+    let (mut kept, mut last) = (Vec::new(), None);
+    for session in managers.iter().flat_map(sessions).chain(created) {
         let Ok(pid) = process(&session) else { continue };
-        let mute = quiet(pid);
-        if (mute || muted.contains(&pid)) && set_mute(&session, mute) {
-            last = Some(mute);
+        // Judged once, so a Studio shown meanwhile stays ours for the sync that show queues.
+        let quiet = quiet(pid);
+        if quiet {
+            kept.push(pid);
         }
-        if mute && !still.contains(&pid) {
-            still.push(pid);
-        }
+        last = settle(&session, pid, quiet, &mut muted, false).or(last);
     }
-    // Processes that exited took their sessions with them.
-    *muted = still;
+    // Unmuted now, or exited with their sessions.
+    muted.retain(|pid| kept.contains(pid));
     if let Some(mute) = last {
         set_last(mute);
     }
@@ -138,22 +164,23 @@ fn sessions(manager: &IAudioSessionManager2) -> Vec<IAudioSessionControl> {
 
 /// Told by Windows of each new audio session, on a thread of its own.
 #[implement(IAudioSessionNotification)]
-struct Created;
+struct Creations;
 
-impl IAudioSessionNotification_Impl for Created_Impl {
+impl IAudioSessionNotification_Impl for Creations_Impl {
     fn OnSessionCreated(&self, session: Ref<IAudioSessionControl>) -> Result<()> {
-        // A Studio that should be heard, started with a hidden Studio's mute.
-        if let Some(session) = session.as_ref()
-            && let Ok(pid) = process(session)
-            && marker().exists()
-            && crate::studio_process::is_studio(pid)
-            && !quiet(pid)
-            && set_mute(session, false)
-        {
-            set_last(false);
+        // Settled here, as Windows' list of sessions may not have this one yet. MUTED is held
+        // across the marker update, so a mute and its marker are never seen apart.
+        let mut muted = MUTED.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = session.as_ref() else { return Ok(()) };
+        let Ok(pid) = process(session) else { return Ok(()) };
+        if crate::studio_process::is_studio(pid) {
+            let mut created = CREATED.lock().unwrap_or_else(|p| p.into_inner());
+            created.retain(|session| process(&session.0).is_ok_and(crate::studio_process::is_studio));
+            created.push(Created(session.clone()));
         }
-        // A hidden Studio's new session is muted on the audio thread.
-        sync();
+        if let Some(mute) = settle(session, pid, quiet(pid), &mut muted, true) {
+            set_last(mute);
+        }
         Ok(())
     }
 }
