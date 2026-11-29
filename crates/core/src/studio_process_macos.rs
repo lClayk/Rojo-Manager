@@ -86,14 +86,22 @@ fn descends(pid: u32, root: u32) -> bool {
 /// Studio opened from another's start page is its child too, but edits a place of its own.
 fn belongs_to(pid: u32, root: u32) -> bool {
     let arguments = arguments(pid);
-    let value = |name: &str| {
-        let at = arguments.iter().position(|a| a.eq_ignore_ascii_case(name))?;
-        arguments.get(at + 1)
-    };
-    if let Some(edits) = value("-editpid") {
+    if let Some(edits) = value(&arguments, "-editpid") {
         return edits.parse() == Ok(root);
     }
-    value("-task").is_some_and(|task| task.starts_with("Start")) && descends(pid, root)
+    value(&arguments, "-task").is_some_and(|task| task.starts_with("Start")) && descends(pid, root)
+}
+
+/// The value after a command line flag, in any case.
+fn value<'a>(arguments: &'a [String], name: &str) -> Option<&'a String> {
+    let at = arguments.iter().position(|a| a.eq_ignore_ascii_case(name))?;
+    arguments.get(at + 1)
+}
+
+/// Whether a Studio runs a playtest's server or client rather than an editor.
+fn is_playtest(pid: u32) -> bool {
+    let arguments = arguments(pid);
+    value(&arguments, "-editpid").is_some() || value(&arguments, "-task").is_some_and(|task| task.starts_with("Start"))
 }
 
 /// The playtest Studios of a Studio.
@@ -113,12 +121,9 @@ fn hide(pid: u32) {
 fn keep_hidden(this: (u32, u64), settle: Duration) {
     let root = this.0;
     let mut until = Instant::now() + settle;
-    // When each playtest Studio stops being hidden again. One already running when a restarted
-    // Rojo Manager takes over is not starting.
-    let mut seen: HashMap<u32, Instant> = HashMap::new();
-    if settle.is_zero() {
-        seen.extend(members(root).into_iter().map(|member| (member, until)));
-    }
+    // When each playtest Studio stops being hidden again. One already running, as when a Studio
+    // is hidden mid-playtest or a restarted Rojo Manager takes over, is not starting.
+    let mut seen: HashMap<u32, Instant> = members(root).into_iter().map(|member| (member, until)).collect();
     while super::is_studio(root) {
         let now = Instant::now();
         let members = members(root);
@@ -180,14 +185,16 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     static LAUNCHING: Mutex<()> = Mutex::new(());
     let _launching = LAUNCHING.lock().unwrap_or_else(|p| p.into_inner());
     let before = studios();
-    // `-j` launches the app hidden; `-g` leaves the app in front where it is.
-    let status = Command::new("open").args(["-j", "-g", target]).status()?;
+    // `-n` starts a Studio of its own, as Studio does for each place, so `-j` launches it hidden
+    // even while another Studio runs; `-g` leaves the app in front where it is.
+    let status = Command::new("open").args(["-n", "-j", "-g", target]).status()?;
     if !status.success() {
         return Err(io::Error::other(format!("open exited with {status}")));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Some(pid) = studios().into_iter().find(|pid| !before.contains(pid)) {
+        // Not a playtest another Studio starts meanwhile.
+        if let Some(pid) = studios().into_iter().find(|pid| !before.contains(pid) && !is_playtest(*pid)) {
             keep(pid, super::STARTUP, true);
             return Ok(Some(pid));
         }

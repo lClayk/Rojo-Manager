@@ -1379,8 +1379,15 @@ impl Engine {
             let before = state.bridges.get(&id);
             let own_idle_close =
                 before.and_then(|report| report.idle_close).or(restored.as_ref().and_then(|r| r.idle_close));
-            let keep_cursor =
+            // A reloaded plugin reports anew from the same Studio, which keeps the agent's choice.
+            let same_studio = || {
+                let reports = state.bridges.values().filter(|report| pid.is_some() && report.pid == pid);
+                reports.filter_map(|r| Some((r.seen, r.keep_cursor?))).max_by_key(|(seen, _)| *seen).map(|c| c.1)
+            };
+            let own_keep_cursor =
                 before.and_then(|report| report.keep_cursor).or(restored.as_ref().and_then(|r| r.keep_cursor));
+            let inherited = own_keep_cursor.is_none().then(same_studio).flatten();
+            let keep_cursor = own_keep_cursor.or(inherited);
             // A bridge without a file claims the file launch it came from: by its process, on any poll
             // once that is known; a launch without a process (off Windows) only by a new bridge with
             // the file name Studio gives the place.
@@ -1434,7 +1441,8 @@ impl Engine {
                 keep_cursor,
                 file,
             };
-            let claimed_now = !had_file && report.file.is_some();
+            // Saved under this bridge too, so a restart finds what it claimed or took over.
+            let claimed_now = !had_file && report.file.is_some() || inherited.is_some();
             let previous = state.bridges.insert(id, report);
             if claimed_now {
                 save_studios(&state);
@@ -1651,6 +1659,11 @@ impl Engine {
         let mut state = self.lock();
         let report = state.bridges.get_mut(&id).ok_or_else(|| ControlError::new("That Studio closed", 404))?;
         report.keep_cursor = Some(keep);
+        // A reloaded plugin's old and new reports name the same Studio; both get the choice.
+        if let Some(pid) = report.pid {
+            let same_studio = state.bridges.values_mut().filter(|report| report.pid == Some(pid));
+            same_studio.for_each(|report| report.keep_cursor = Some(keep));
+        }
         save_studios(&state);
         Ok(())
     }
@@ -1659,9 +1672,9 @@ impl Engine {
     /// setting, with the choice of the agent that opened it when the setting leaves it to agents.
     pub fn keeps_cursor(&self, pid: u32) -> bool {
         let state = self.lock();
-        // The newest report, as a reloaded plugin leaves its old one for a while.
-        let report = state.bridges.values().filter(|report| report.pid == Some(pid)).max_by_key(|r| r.seen);
-        let agent = report.and_then(|report| report.keep_cursor);
+        // The newest choice: a reloaded plugin reports anew, without the one made on its old report.
+        let reports = state.bridges.values().filter(|report| report.pid == Some(pid));
+        let agent = reports.filter_map(|r| Some((r.seen, r.keep_cursor?))).max_by_key(|(seen, _)| *seen).map(|c| c.1);
         state.config.settings.keep_cursor.keeps(agent)
     }
 

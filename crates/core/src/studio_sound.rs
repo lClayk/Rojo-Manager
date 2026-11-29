@@ -4,8 +4,7 @@
 //!
 //! Windows saves each mute as it is set and starts every new Studio session with the last one set
 //! on any Studio. So while that was a hidden Studio's mute, a marker file says so, and a new Studio
-//! that should be heard is unmuted as it starts, or, for one started while Rojo Manager was
-//! closed, as Rojo Manager starts.
+//! that should be heard is unmuted as it starts, even after Rojo Manager restarts.
 //!
 //! One thread holds the audio objects and waits for `sync` calls; Windows reports new audio
 //! sessions, such as a playtest client's, and speakers coming and going to the callbacks below. It
@@ -47,12 +46,9 @@ pub fn sync() {
         std::thread::spawn(move || {
             // SAFETY: COM is set up once for this thread, which keeps every audio object it makes.
             let Ok(mut speakers) = (unsafe { Speakers::start() }) else { return };
-            // The first pass also settles Studios that started while Rojo Manager was closed.
-            let mut first = true;
             for () in receive {
                 speakers.refresh();
-                apply(&speakers.managers, first);
-                first = false;
+                apply(&speakers.managers);
             }
         });
         send
@@ -176,9 +172,8 @@ fn settle(session: &IAudioSessionControl, pid: u32, quiet: bool, muted: &mut Vec
     ((muted.contains(&pid) || inherited) && set_mute(session, false)).then_some(false)
 }
 
-/// Mute or unmute every session to match its process; with `new`, Studio sessions start with the
-/// last mute set on any Studio, as in `settle`.
-fn apply(managers: &[(String, IAudioSessionManager2)], new: bool) {
+/// Mute or unmute every session to match its process.
+fn apply(managers: &[(String, IAudioSessionManager2)]) {
     let mut muted = MUTED.lock().unwrap_or_else(|p| p.into_inner());
     let mut created = CREATED.lock().unwrap_or_else(|p| p.into_inner());
     created.retain(|session| live(&session.0));
@@ -191,7 +186,7 @@ fn apply(managers: &[(String, IAudioSessionManager2)], new: bool) {
         if quiet {
             kept.push(pid);
         }
-        last = settle(&session, pid, quiet, &mut muted, new).or(last);
+        last = settle(&session, pid, quiet, &mut muted, false).or(last);
     }
     // Unmuted now, or exited with their sessions.
     muted.retain(|pid| kept.contains(pid));
@@ -253,10 +248,12 @@ impl IMMNotificationClient_Impl for Changes_Impl {
     }
 
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        sync();
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        sync();
         Ok(())
     }
 
