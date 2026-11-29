@@ -247,6 +247,16 @@ pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
     sockets().ok()?.iter().find(|socket| socket.local == client && socket.remote == server).map(|socket| socket.pid)
 }
 
+/// The process that started a running one (proc_pidinfo), or None.
+pub fn parent_process(pid: u32) -> Option<u32> {
+    // SAFETY: `info` is a zeroed proc_bsdinfo of the size passed.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as c_int;
+    let read =
+        unsafe { libc::proc_pidinfo(pid as c_int, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<c_void>(), size) };
+    (read == size && info.pbi_ppid != 0).then_some(info.pbi_ppid)
+}
+
 /// Executable file name of a running process (proc_pidpath), or None.
 pub fn process_name(pid: u32) -> Option<String> {
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];

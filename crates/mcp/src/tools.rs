@@ -154,8 +154,8 @@ pub fn specs(settings: Settings) -> Value {
         },
         {
             "name": "studio_output",
-            "description": "Studio's Output for an open place, oldest first: Edit mode and a playtest's server, not \
-                its client. Pass project or instance_id.",
+            "description": "One Studio window's Output, oldest first: Edit mode and its playtest's server, not \
+                the clients. Pass project or instance_id.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "project": {"type": "string", "description": "Project name"},
                 "instance_id": {"type": "string", "description": "Studio instance ID when ambiguous."},

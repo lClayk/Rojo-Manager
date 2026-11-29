@@ -15,7 +15,7 @@ mod platform;
 #[path = "localnet_windows.rs"]
 mod platform;
 
-pub use platform::{connection_owner, kill_process, listeners, process_name, tcp_snapshot};
+pub use platform::{connection_owner, kill_process, listeners, parent_process, process_name, tcp_snapshot};
 
 /// The processes owning a top-level window whose title starts with `prefix`. Windows only.
 #[cfg(windows)]

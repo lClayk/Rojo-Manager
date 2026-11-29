@@ -10,6 +10,9 @@ use windows::Win32::NetworkManagement::IpHelper::{
     TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
     TerminateProcess,
@@ -113,6 +116,26 @@ pub fn process_name(pid: u32) -> Option<String> {
     queried.ok()?;
     let path = String::from_utf16_lossy(&path[..size as usize]);
     Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
+}
+
+/// The process that started a running one, from a snapshot of the process list, or None.
+pub fn parent_process(pid: u32) -> Option<u32> {
+    // SAFETY: a snapshot read with a correctly sized entry, closed below.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        let mut parent = None;
+        while more {
+            if entry.th32ProcessID == pid {
+                parent = Some(entry.th32ParentProcessID);
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        close(snapshot);
+        parent
+    }
 }
 
 /// The processes owning a top-level window, shown or hidden, whose title starts with `prefix`,

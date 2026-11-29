@@ -60,7 +60,7 @@ AI agents can run your Rojo servers, open places in Studio, connect the Rojo plu
 | `rojo_session` | Connects or disconnects Rojo, accepts or aborts the first sync, restores backups, and pulls from Studio |
 | `lane` | Gives an agent its own copy of a project, with its own server and Studio, for parallel work |
 | `server_logs` | Reads a project's recent Rojo output |
-| `studio_output` | Reads Studio's Output for an open place |
+| `studio_output` | Reads the Output of one Studio window and its playtest server |
 | `manage_project` | Adds, creates, converts, changes, or removes projects |
 | `setup` | Shows what is installed and what needs the user, installs app and bridge updates, and finishes the first-run setup |
 | `app_settings` | Reads or changes the app's settings |

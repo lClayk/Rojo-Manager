@@ -406,6 +406,20 @@ pub fn is_studio(pid: u32) -> bool {
     crate::localnet::process_name(pid).is_some_and(|name| name.to_lowercase().starts_with("robloxstudio"))
 }
 
+/// The edit Studio a Studio process belongs to: for a multiplayer playtest's server, the Studio
+/// that started it; otherwise the process itself.
+pub fn edit_studio(pid: u32) -> u32 {
+    let mut studio = pid;
+    // A few steps at most: a reused process number must not lead around in circles.
+    for _ in 0..4 {
+        match crate::localnet::parent_process(studio).filter(|parent| *parent != studio && is_studio(*parent)) {
+            Some(parent) => studio = parent,
+            None => break,
+        }
+    }
+    studio
+}
+
 /// Whether this Studio's main window is hidden; None when it has none yet, or off Windows.
 pub fn hidden(pid: u32) -> Option<bool> {
     #[cfg(windows)]

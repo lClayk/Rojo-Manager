@@ -454,6 +454,9 @@ pub struct OutputLine {
     /// Readers get `next` instead.
     #[serde(skip)]
     pub seq: u64,
+    /// The edit Studio whose window printed it, or whose playtest did, when its process is known.
+    #[serde(skip)]
+    pub studio: Option<u32>,
     pub context: OutputContext,
     pub kind: OutputKind,
     pub text: String,
@@ -1808,15 +1811,16 @@ impl Engine {
         self.studio_command(instance, action, json!({})).map(|_| ()).map_err(|error| error.message)
     }
 
-    /// Keep new lines of a place's Output; the oldest go past OUTPUT_CAP.
-    pub fn report_output(&self, output: StudioOutput) {
+    /// Keep new lines of a place's Output, from the edit Studio `studio` when its process is known;
+    /// the oldest go past OUTPUT_CAP.
+    pub fn report_output(&self, output: StudioOutput, studio: Option<u32>) {
         let mut guard = self.lock();
         let state = &mut *guard;
         let name = output.place_name.filter(|name| output.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         // A Studio that prints is in use, such as one running a playtest.
         let now = Instant::now();
         let place = state.bridges.values_mut().filter(|r| r.place_id == output.place_id && r.place_name == name);
-        place.for_each(|report| report.active = now);
+        place.filter(|report| studio.is_none() || report.pid == studio).for_each(|report| report.active = now);
         let buffer = state.output.entry((output.place_id, name)).or_default();
         for line in output.lines {
             let mut text = line.text;
@@ -1827,7 +1831,8 @@ impl Engine {
             if buffer.len() == OUTPUT_CAP {
                 buffer.pop_front();
             }
-            buffer.push_back(OutputLine { seq: state.output_seq, context: output.context, kind: line.kind, text });
+            let seq = state.output_seq;
+            buffer.push_back(OutputLine { seq, studio, context: output.context, kind: line.kind, text });
         }
     }
 
@@ -1854,8 +1859,10 @@ impl Engine {
                 409,
             ));
         }
+        // Another window of the same place, or one closed before this opened it, printed the rest.
+        let own = |line: &&OutputLine| line.studio.is_none() || report.pid.is_none() || line.studio == report.pid;
         let lines: Vec<&OutputLine> =
-            buffer.into_iter().flatten().filter(|line| line.seq > since && line.kind >= level).collect();
+            buffer.into_iter().flatten().filter(|line| line.seq > since && line.kind >= level).filter(own).collect();
         let next = buffer.and_then(VecDeque::back).map_or(since, |line| line.seq.max(since));
         Ok(json!({ "lines": &lines[lines.len().saturating_sub(count)..], "next": next }))
     }
@@ -3109,8 +3116,12 @@ impl ControlHandler for Control {
         self.0.report_studio_rojo_plugins(count);
     }
 
-    fn report_output(&self, output: StudioOutput) {
-        self.0.report_output(output);
+    fn report_output(&self, output: StudioOutput, connection: Option<(u16, u16)>) {
+        let studio = connection
+            .and_then(|(client, server)| localnet::connection_owner(client, server))
+            .filter(|pid| studio_process::is_studio(*pid))
+            .map(studio_process::edit_studio);
+        self.0.report_output(output, studio);
     }
 
     fn settings(&self, changes: Option<&Map<String, Value>>) -> Result<Value, ControlError> {
@@ -3404,28 +3415,37 @@ mod tests {
         report(2, 200, None, json!({"bridge": OUTPUT_BRIDGE - 1}));
         report(3, 0, Some("Lane-1.rbxl"), json!({"bridge": OUTPUT_BRIDGE}));
         let line = |text: &str, kind| crate::control::OutputReport { text: text.into(), kind };
-        engine.report_output(StudioOutput {
-            place_id: 0,
-            place_name: Some("Lane-2.rbxl".into()),
-            context: OutputContext::Edit,
-            lines: vec![line("other lane", OutputKind::Output)],
-        });
-        engine.report_output(StudioOutput {
-            place_id: 0,
-            place_name: Some("Lane-1.rbxl".into()),
-            context: OutputContext::Edit,
-            lines: vec![line("lane", OutputKind::Output)],
-        });
-        engine.report_output(StudioOutput {
-            place_id: 100,
-            place_name: None,
-            context: OutputContext::Server,
-            lines: vec![
-                line("hi", OutputKind::Output),
-                line("careful", OutputKind::Warning),
-                line("boom", OutputKind::Error),
-            ],
-        });
+        engine.report_output(
+            StudioOutput {
+                place_id: 0,
+                place_name: Some("Lane-2.rbxl".into()),
+                context: OutputContext::Edit,
+                lines: vec![line("other lane", OutputKind::Output)],
+            },
+            None,
+        );
+        engine.report_output(
+            StudioOutput {
+                place_id: 0,
+                place_name: Some("Lane-1.rbxl".into()),
+                context: OutputContext::Edit,
+                lines: vec![line("lane", OutputKind::Output)],
+            },
+            None,
+        );
+        engine.report_output(
+            StudioOutput {
+                place_id: 100,
+                place_name: None,
+                context: OutputContext::Server,
+                lines: vec![
+                    line("hi", OutputKind::Output),
+                    line("careful", OutputKind::Warning),
+                    line("boom", OutputKind::Error),
+                ],
+            },
+            None,
+        );
         let read = |since, level, count| engine.studio_output("1", since, level, count).unwrap();
         let texts = |value: Value| -> Vec<String> {
             value["lines"].as_array().unwrap().iter().map(|line| line["text"].as_str().unwrap().into()).collect()
@@ -3439,6 +3459,21 @@ mod tests {
         assert_eq!(texts(engine.studio_output("3", 0, OutputKind::Output, 100).unwrap()), ["lane"]);
         assert_eq!(engine.studio_output("2", 0, OutputKind::Output, 100).unwrap_err().status, 409);
         assert_eq!(engine.studio_output("9", 0, OutputKind::Output, 100).unwrap_err().status, 404);
+        // Each window of a place reads what it printed, not another window's lines, nor those of a
+        // Studio closed before it opened the place.
+        report(4, 100, None, json!({"bridge": OUTPUT_BRIDGE}));
+        engine.lock().bridges.get_mut(&1).unwrap().pid = Some(11);
+        engine.lock().bridges.get_mut(&4).unwrap().pid = Some(44);
+        let print = |text: &str, studio| {
+            let lines = vec![line(text, OutputKind::Output)];
+            let output = StudioOutput { place_id: 100, place_name: None, context: OutputContext::Edit, lines };
+            engine.report_output(output, Some(studio));
+        };
+        print("closed window", 7);
+        print("first", 11);
+        print("second", 44);
+        assert_eq!(texts(engine.studio_output("1", 5, OutputKind::Output, 100).unwrap()), ["first"]);
+        assert_eq!(texts(engine.studio_output("4", 5, OutputKind::Output, 100).unwrap()), ["second"]);
     }
 
     #[test]
