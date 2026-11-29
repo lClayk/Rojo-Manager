@@ -1379,8 +1379,15 @@ impl Engine {
             let before = state.bridges.get(&id);
             let own_idle_close =
                 before.and_then(|report| report.idle_close).or(restored.as_ref().and_then(|r| r.idle_close));
-            let keep_cursor =
+            // A reloaded plugin reports anew from the same Studio, which keeps the agent's choice.
+            let same_studio = || {
+                let reports = state.bridges.values().filter(|report| pid.is_some() && report.pid == pid);
+                reports.filter_map(|r| Some((r.seen, r.keep_cursor?))).max_by_key(|(seen, _)| *seen).map(|c| c.1)
+            };
+            let own_keep_cursor =
                 before.and_then(|report| report.keep_cursor).or(restored.as_ref().and_then(|r| r.keep_cursor));
+            let inherited = own_keep_cursor.is_none().then(same_studio).flatten();
+            let keep_cursor = own_keep_cursor.or(inherited);
             // A bridge without a file claims the file launch it came from: by its process, on any poll
             // once that is known; a launch without a process (off Windows) only by a new bridge with
             // the file name Studio gives the place.
@@ -1434,7 +1441,8 @@ impl Engine {
                 keep_cursor,
                 file,
             };
-            let claimed_now = !had_file && report.file.is_some();
+            // Saved under this bridge too, so a restart finds what it claimed or took over.
+            let claimed_now = !had_file && report.file.is_some() || inherited.is_some();
             let previous = state.bridges.insert(id, report);
             if claimed_now {
                 save_studios(&state);
@@ -1552,7 +1560,7 @@ impl Engine {
         Ok((id, pid))
     }
 
-    /// Open a Studio without a project. With `hidden`, it shows no window (Windows only); one whose
+    /// Open a Studio without a project. With `hidden`, it shows no window; one whose
     /// bridge has not reported in 3 minutes is shown, as something there, such as a dialog, may need
     /// the user. Answers the place file it opened, for a file or a baseplate.
     pub fn open_target(self: &Arc<Self>, target: StudioTarget, hidden: bool) -> Result<Option<PathBuf>, String> {
@@ -1592,11 +1600,10 @@ impl Engine {
         Ok(file)
     }
 
-    /// Hide or show one Studio window. Where hiding is not supported, it stays visible.
+    /// Hide or show one Studio window.
     pub fn set_studio_hidden(&self, instance: &str, hidden: bool) -> Result<(), ControlError> {
         let (id, pid) = self.bridge_process(instance)?;
         studio_process::set_hidden(pid, hidden);
-        let hidden = hidden && studio_process::CAN_HIDE;
         if let Some(report) = self.lock().bridges.get_mut(&id) {
             report.hidden = hidden;
             report.active = Instant::now();
@@ -1652,6 +1659,11 @@ impl Engine {
         let mut state = self.lock();
         let report = state.bridges.get_mut(&id).ok_or_else(|| ControlError::new("That Studio closed", 404))?;
         report.keep_cursor = Some(keep);
+        // A reloaded plugin's old and new reports name the same Studio; both get the choice.
+        if let Some(pid) = report.pid {
+            let same_studio = state.bridges.values_mut().filter(|report| report.pid == Some(pid));
+            same_studio.for_each(|report| report.keep_cursor = Some(keep));
+        }
         save_studios(&state);
         Ok(())
     }
@@ -1660,7 +1672,9 @@ impl Engine {
     /// setting, with the choice of the agent that opened it when the setting leaves it to agents.
     pub fn keeps_cursor(&self, pid: u32) -> bool {
         let state = self.lock();
-        let agent = state.bridges.values().find(|report| report.pid == Some(pid)).and_then(|r| r.keep_cursor);
+        // The newest choice: a reloaded plugin reports anew, without the one made on its old report.
+        let reports = state.bridges.values().filter(|report| report.pid == Some(pid));
+        let agent = reports.filter_map(|r| Some((r.seen, r.keep_cursor?))).max_by_key(|(seen, _)| *seen).map(|c| c.1);
         state.config.settings.keep_cursor.keeps(agent)
     }
 
@@ -2515,15 +2529,14 @@ impl Engine {
     }
 
     /// Open the project's place in Studio. A local place is built first when its file is missing,
-    /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window
-    /// (Windows only; elsewhere it opens visible). A Studio that already has the place open is shown
-    /// or hidden instead, where that is supported.
+    /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window. A
+    /// Studio that already has the place open is shown or hidden instead.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
         let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
         let place = project.place.clone();
         let place = place.ok_or_else(|| format!("{name} has no linked place. Set one in Rojo Manager."))?;
         let open = self.place_processes(&project);
-        if studio_process::CAN_HIDE && !open.is_empty() {
+        if !open.is_empty() {
             for pid in &open {
                 studio_process::set_hidden(*pid, hidden);
             }

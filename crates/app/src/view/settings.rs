@@ -272,7 +272,7 @@ pub fn render(view: &MainView, snapshot: &Snapshot, cx: &mut Context<MainView>) 
     let mut agents = plugin_rows(snapshot, cx);
     agents.extend(tool_toggles(snapshot, cx));
     agents.push(keep_cursor_row(snapshot, cx));
-    if studio_process::CAN_HIDE {
+    if studio_process::CAN_MUTE {
         let hint = Some("With its playtests, until it is shown. Agents cannot change this");
         agents.push(toggle(snapshot, "mute_hidden", "Mute hidden Studio", hint, cx));
     }

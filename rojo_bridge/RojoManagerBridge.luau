@@ -25,14 +25,15 @@
 --
 -- In a Studio Rojo Manager hides, Studio moves the user's cursor to the hidden game view when a
 -- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
--- asks Rojo Manager whether its Studio is hidden (and the keep_cursor setting is on), and until it
--- is shown, flags each player; the client then keeps an invisible modal button, which frees the mouse.
+-- asks Rojo Manager every few seconds whether its Studio is hidden (and the keep_cursor setting is
+-- on), and while it is, flags each player; the client then keeps an invisible modal button, which
+-- frees the mouse.
 
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
 
-local VERSION = 14
+local VERSION = 15
 local POLL_URL = "http://localhost:34871/bridge/"
 local REPORT_URL = "http://localhost:34871/rojo-plugins/"
 local OUTPUT_URL = "http://localhost:34871/output"
@@ -42,8 +43,10 @@ local KEEP_CURSOR_URL = "http://localhost:34871/keep-cursor"
 -- Set on each Player in a hidden Studio's playtest; the client then keeps a ScreenGui of this name
 -- in PlayerGui. Both exist only while the playtest runs.
 local KEEP_CURSOR_ATTRIBUTE = "RojoManagerKeepCursor"
--- How often a hidden playtest's server asks whether its Studio has been shown.
+-- How often a playtest's server asks whether its Studio is hidden, and how many unanswered asks in
+-- a row (Rojo Manager closed) clear the flags.
 local HIDDEN_RECHECK_SECONDS = 2
+local HIDDEN_RECHECK_MISSES = 3
 -- The largest backup or capture Rojo Manager accepts, base64 included.
 local MAX_BACKUP_BYTES = 64 * 1024 * 1024
 -- Marks each copy in a backup with the full name it had, so restore finds its parent.
@@ -750,26 +753,27 @@ local function modalGui(): ScreenGui
 	return screen
 end
 
--- In a playtest's server: while Rojo Manager says to keep the cursor, flag each player. Asked again
--- every few seconds only while flagged; once the window is shown or the setting is off, the flags go.
+-- In a playtest's server, for as long as it runs: while Rojo Manager says to keep the cursor, flag
+-- each player, as when an agent hides the Studio mid-playtest. Asked first before any client
+-- starts; once the window is shown, the setting is off, or Rojo Manager is gone, the flags go.
 local function keepCursorWhileHidden()
-	if keepCursor() ~= true then
-		return
-	end
 	local players = game:GetService("Players")
+	local keeping, misses = false, 0
 	local function flag(player: Player)
-		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, true)
+		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, if keeping then true else nil)
 	end
-	local added = players.PlayerAdded:Connect(flag)
-	for _, player in players:GetPlayers() do
-		flag(player)
-	end
-	while keepCursor() ~= false do
+	players.PlayerAdded:Connect(flag)
+	while true do
+		local answer = keepCursor()
+		misses = if answer == nil then misses + 1 else 0
+		local keep = if answer == nil then keeping and misses < HIDDEN_RECHECK_MISSES else answer
+		if keep ~= keeping then
+			keeping = keep
+			for _, player in players:GetPlayers() do
+				flag(player)
+			end
+		end
 		task.wait(HIDDEN_RECHECK_SECONDS)
-	end
-	added:Disconnect()
-	for _, player in players:GetPlayers() do
-		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, nil)
 	end
 end
 
@@ -778,10 +782,18 @@ end
 -- PlayerGui or turn its ScreenGuis off, so a removed button is made again and a disabled one enabled.
 local function freeMouseWhileFlagged()
 	local players = game:GetService("Players")
-	local player = players.LocalPlayer or players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	-- The signal's Wait gives no value, so LocalPlayer is read again after it.
+	while not players.LocalPlayer do
+		players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	end
+	local player = players.LocalPlayer :: Player
 	local playerGui = player:WaitForChild("PlayerGui")
 	local gui: ScreenGui? = nil
 	local function update()
+		-- Not while the playtest ends and takes PlayerGui with it.
+		if not playerGui:IsDescendantOf(game) then
+			return
+		end
 		local keep = player:GetAttribute(KEEP_CURSOR_ATTRIBUTE) == true
 		if keep and not gui then
 			local screen = modalGui()
@@ -792,7 +804,11 @@ local function freeMouseWhileFlagged()
 			screen.AncestryChanged:Connect(function()
 				if gui == screen and screen.Parent ~= playerGui then
 					gui = nil
-					task.defer(update)
+					-- Moved elsewhere by the game: made again, so this one goes.
+					task.defer(function()
+						screen:Destroy()
+						update()
+					end)
 				end
 			end)
 			screen.Parent = playerGui

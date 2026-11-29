@@ -72,8 +72,8 @@ pub fn specs(settings: Settings) -> Value {
                     as numbered in its version history. Without project."},
                 "connect_rojo": {"type": "boolean", "default": false,
                     "description": "With project: also start its server and connect Rojo"},
-                "hidden": {"type": "boolean", "description": "true opens or hides Studio without a window or sound \
-                    (Windows only), for work the user need not watch, with its multiplayer playtests' windows; false shows \
+                "hidden": {"type": "boolean", "description": "true opens or hides Studio without a window (and \
+                    sound, on Windows), for work the user need not watch, with its multiplayer playtests' windows; false shows \
                     it. Omit to leave it as it is."},
                 "idle_close": {"type": "integer", "minimum": 0, "maximum": 10080, "description": "Close this Studio \
                     after this many minutes with nothing happening, losing unsaved changes; 0 for off. For a \
@@ -117,7 +117,8 @@ pub fn specs(settings: Settings) -> Value {
                     \"lane B\""},
                 "hidden": {"type": "boolean", "description": "For create: as in open_place"},
                 "idle_close": {"type": "integer", "minimum": 0, "maximum": 10080, "description": "For create: as \
-                    in open_place; the lane stays"}}},
+                    in open_place; the lane stays"},
+                "keep_cursor": {"type": "boolean", "description": "For create: as in open_place"}}},
         },
         {
             "name": "server_logs",
@@ -1073,7 +1074,7 @@ fn send_keep_cursor(backend: &dyn Backend, instance_id: Option<&str>, options: S
 /// Said when a hidden window was asked for but Studio is visible.
 fn hidden_note(options: StudioOptions, hidden: bool) -> Option<&'static str> {
     (options.hidden == Some(true) && !hidden)
-        .then_some("Studio's window could not be hidden here (hiding is Windows only), so it is open and visible.")
+        .then_some("Studio's window could not be hidden, so it is open and visible.")
 }
 
 #[derive(Debug, Serialize)]

@@ -29,7 +29,7 @@ Click **Add project** to add a folder with a `*.project.json` file, make a new p
 - **Accept** and **Abort** show when Rojo waits for its first sync to be confirmed, with what accepting would add, change, and remove.
 - **Pull** writes what Studio has back into the project's files with `rojo syncback`, for work done in Studio. It lists the files first. Studio's version wins, so files for instances Studio does not have are removed. Needs Rojo 7.7 or later and Lune.
 - **Idle close** closes the place's Studio after that many minutes with nothing happening in it. Unsaved changes there are lost. Settings can turn it off for every project and for agents.
-- **Show Studio** shows a Studio window that an agent opened hidden. One that belongs to no project gets a **Show** banner instead. A multiplayer playtest's server and client windows stay hidden with it and show with it, and showing it also brings back any dialog that waits for an answer. A hidden Studio is muted with its playtests until it is shown; turn that off with **Mute hidden Studio** in **Settings > Agents**. Playtests in a hidden Studio keep the mouse unlocked, so Studio can't move your cursor to it in first person or shift lock. **Settings > Agents** leaves that to the agent that opened it (it keeps the cursor unless the agent needs mouse lock), or makes it always or never happen.
+- **Show Studio** shows a Studio window that an agent opened hidden. One that belongs to no project gets a **Show** banner instead. A multiplayer playtest's server and client windows stay hidden with it and show with it, and showing it also brings back any dialog that waits for an answer. On Windows, a hidden Studio is also muted with its playtests until it is shown; turn that off with **Mute hidden Studio** in **Settings > Agents**. On macOS, a hidden Studio keeps its Dock icon, and clicking it shows the Studio. Playtests in a hidden Studio keep the mouse unlocked, so Studio can't move your cursor to it in first person or shift lock. **Settings > Agents** leaves that to the agent that opened it (it keeps the cursor unless the agent needs mouse lock), or makes it always or never happen.
 - A **history icon** restores instances Rojo removed from Studio. The last 20 backups are kept per project.
 - **Autostart** starts the server with the manager, and **Sourcemap** keeps `sourcemap.json` current for [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp).
 - **Wally**, **Rokit**, and **Aftman** install the project's packages and pinned tools. **Settings > Tools** installs and updates global tools through Rokit.
@@ -56,7 +56,7 @@ AI agents can run your Rojo servers, open places in Studio, connect the Rojo plu
 | --- | --- |
 | `list_projects` | Projects with their server state, port, linked place, and Rojo's status in Studio |
 | `rojo_server` | Starts, stops, or restarts a project's server |
-| `open_place` | Opens a project's place, a place ID, a saved version of a place, a `.rbxl` file, or a new baseplate in Studio, optionally connecting Rojo, without a window (Windows only), or with an idle close |
+| `open_place` | Opens a project's place, a place ID, a saved version of a place, a `.rbxl` file, or a new baseplate in Studio, optionally connecting Rojo, without a window, or with an idle close |
 | `rojo_session` | Connects or disconnects Rojo, accepts or aborts the first sync, restores backups, and pulls from Studio |
 | `lane` | Gives an agent its own copy of a project, with its own server and Studio, for parallel work |
 | `server_logs` | Reads a project's recent Rojo output |

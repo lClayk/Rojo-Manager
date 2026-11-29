@@ -148,7 +148,7 @@ struct Socket {
     pid: u32,
 }
 
-fn pids() -> io::Result<Vec<c_int>> {
+pub(crate) fn pids() -> io::Result<Vec<c_int>> {
     // SAFETY: a null buffer asks for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if count <= 0 {
@@ -244,7 +244,16 @@ pub fn tcp_snapshot(connections: bool) -> io::Result<(HashMap<u16, u32>, HashMap
 /// The process at the client end of a loopback connection: the one whose socket has local port
 /// `client` and is connected to `server`.
 pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
-    sockets().ok()?.iter().find(|socket| socket.local == client && socket.remote == server).map(|socket| socket.pid)
+    // Process by process, stopping at the owner, as a playtest asks this every few seconds.
+    let mut found = Vec::new();
+    for pid in pids().ok()? {
+        found.clear();
+        sockets_of(pid, &mut found);
+        if found.iter().any(|socket| socket.local == client && socket.remote == server) {
+            return Some(pid as u32);
+        }
+    }
+    None
 }
 
 /// The process that started a running one (proc_pidinfo), or None.
@@ -259,7 +268,7 @@ pub fn parent_process(pid: u32) -> Option<u32> {
 
 /// Executable file name of a running process (proc_pidpath), or None.
 pub fn process_name(pid: u32) -> Option<String> {
-    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: `path` holds the byte count passed.
     let length = unsafe { libc::proc_pidpath(pid as c_int, path.as_mut_ptr().cast(), path.len() as u32) };
     if length <= 0 {
