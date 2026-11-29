@@ -516,22 +516,16 @@ pub fn root(pid: u32) -> u32 {
 }
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
-/// them. Errors where that is not supported.
-pub fn set_hidden(pid: u32, hide: bool) -> Result<(), String> {
+/// them. Where hiding is not supported, Studio stays visible.
+pub fn set_hidden(pid: u32, hide: bool) {
     #[cfg(windows)]
-    {
-        if hide {
-            platform::hide_family(pid)
-        } else {
-            platform::show(pid)
-        }
-        Ok(())
+    if hide {
+        platform::hide_family(pid)
+    } else {
+        platform::show(pid)
     }
     #[cfg(not(windows))]
-    {
-        let _ = (pid, hide);
-        Err("Hiding Studio is Windows only for now.".into())
-    }
+    let _ = (pid, hide);
 }
 
 /// Whether the user is working in this Studio right now. Always false off Windows.
