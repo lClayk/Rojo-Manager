@@ -39,8 +39,9 @@ mod platform {
 
     /// The windows `hide` hid, by process, so `show` brings back the same ones.
     static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
-    /// Processes opened hidden that are still starting; `show` takes one out to end its hiding.
-    static STARTING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// Processes opened hidden that are still starting, each with the number of its hiding loop;
+    /// `show` takes one out to end its hiding.
+    static STARTING: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
     /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
     /// multiplayer playtest's server and clients.
     static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
@@ -297,11 +298,11 @@ mod platform {
     pub fn hide_family(pid: u32) {
         watch(pid);
         for member in members(pid) {
-            hide(member, true);
             // Still loading: its window does not exist yet for the hide to find.
             if hidden(member).is_none() {
                 hide_while_starting(member, Instant::now() + super::STARTUP);
             }
+            hide(member, true);
         }
         hide(pid, true);
     }
@@ -311,7 +312,7 @@ mod platform {
     pub fn show(pid: u32) {
         let mut main = None;
         for member in members(pid).into_iter().chain([pid]) {
-            STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|starting| *starting != member);
+            STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(starting, _)| *starting != member);
             let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
             let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
             main = main_window(member);
@@ -348,26 +349,29 @@ mod platform {
     /// Keep hiding the windows a Studio opened hidden shows while it starts: until `until`, or
     /// until it is shown or exits. A call while one runs for the process does nothing.
     pub fn hide_while_starting(pid: u32, until: Instant) {
+        static LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let starting = || STARTING.lock().unwrap_or_else(|p| p.into_inner());
+        // Its own number, so a loop a show ended never ends one a later hide started.
+        let this = (pid, LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         {
             let mut starting = starting();
-            if starting.contains(&pid) {
+            if starting.iter().any(|(other, _)| *other == pid) {
                 return; // already being hidden
             }
-            starting.push(pid);
+            starting.push(this);
         }
         std::thread::spawn(move || {
             while Instant::now() < until && !exited(pid, Duration::from_millis(100)) {
                 // Checked and hidden under the lock `show` takes first, so a show is never undone.
                 let starting = starting();
-                if !starting.contains(&pid) {
+                if !starting.contains(&this) {
                     break;
                 }
                 // Not remembered: Studio hides most of these itself, and a later show would bring
                 // those back as stray windows.
                 hide(pid, false);
             }
-            starting().retain(|other| *other != pid);
+            starting().retain(|other| *other != this);
         });
     }
 }
