@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in Rojo Manager doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Add a project
+        2. Click Start
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rojo Manager version
+      description: Shown in Settings.
+      placeholder: "1.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Did an agent do it?
+      description: Whether the problem came from an agent using Rojo Manager's MCP tools.
+      options:
+        - "No"
+        - Claude Code
+        - Codex
+        - Another agent
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or errors
+      description: The server's Logs, the notice text, or the tool error an agent got. Remove anything private, such as project paths or place IDs.
+      render: text
