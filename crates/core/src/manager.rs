@@ -2777,6 +2777,13 @@ impl Engine {
     pub fn check_app_update(self: &Arc<Self>, force: bool, install: bool) {
         let (revision, enabled, beta) = {
             let mut state = self.lock();
+            // A download in progress keeps its status, so a second install cannot start beside it. The
+            // window still hears of the setting that asked for this check.
+            if state.app_update.as_ref().is_some_and(|update| update.state == UpdateState::Installing) {
+                drop(state);
+                self.changed();
+                return;
+            }
             state.app_update_revision += 1;
             state.app_update = None;
             let settings = state.config.settings;
