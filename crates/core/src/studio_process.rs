@@ -85,9 +85,9 @@ mod platform {
         port.map(|raw| HANDLE(raw as *mut _))
     }
 
-    /// Put a hidden Studio in a job of ours, so the Studios it starts, such as a multiplayer
-    /// playtest's server and clients, are reported as they start and hidden with it. Waits on
-    /// Windows, so it costs nothing until then. Repeat calls do nothing.
+    /// Put a hidden Studio, or one being hidden, in a job of ours, so the Studios it starts, such as
+    /// a multiplayer playtest's server and clients, are reported as they start and hidden with it.
+    /// Waits on Windows, so it costs nothing until then. Repeat calls do nothing.
     pub fn watch(pid: u32) {
         let mut families = families();
         let families = families.get_or_insert_default();
@@ -120,11 +120,15 @@ mod platform {
             }
             // A playtest already running, as after a restart of Rojo Manager or when a shown Studio is
             // hidden: its Studios join too, so they show and hide with it and report the clients they add.
+            // One still loading has no window yet for a hide to find, so it is hidden as it starts.
             let members = descendants(pid);
             for member in &members {
                 if let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, *member) {
                     let _ = AssignProcessToJobObject(job, process);
                     let _ = CloseHandle(process);
+                }
+                if hidden(*member).is_none() {
+                    hide_while_starting(*member, Instant::now() + super::STARTUP);
                 }
             }
             families.insert(pid, Family { job: job.0 as isize, members });
