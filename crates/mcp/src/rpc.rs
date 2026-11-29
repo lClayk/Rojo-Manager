@@ -17,19 +17,21 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Rojo Manager runs the Rojo servers for the user's Roblox projects and opens their places in
 Studio. It owns every Rojo process, so never run rojo serve yourself.
 - Usual loop: list_projects, then open_place with project and connect_rojo=true. Edit the project's files and
-  Rojo syncs them; studio_output shows errors. Tools that start or connect something wait for the result, so
-  there is no need to poll.
+  Rojo syncs them; Studio's Output (studio_output) shows errors. Tools that start or connect something wait for
+  the result, so there is no need to poll.
 - A project with no linked place: pass place to open_place, or place=local for one built from its files.
 - rojo_session reporting Confirming means Rojo waits for its first sync to be approved: accept or abort. Edits
   made in Studio, such as UI, go back to files with rojo_session pull.
 - For work the user need not watch, open_place hidden=true, with idle_close so it closes once unused. For
   work beside another agent, use lane create instead of sharing a Studio.
-Server states: off, starting, serving (no Studio connected), connected (a Studio is syncing), external (started
-outside Rojo Manager, still controllable), blocked (another app owns the port).
 - setup shows what is installed and what the user must do. Use it when Studio cannot be reached or the user asks
   you to set Rojo Manager up.
-Studio is reached through the Rojo Manager bridge, installed from Settings > Agents or with setup. instanceId values
-are Rojo Manager's; to use another Studio MCP's tools, match its Studio windows by placeId.";
+Server states: off, starting, serving (no Studio connected), connected (a Studio is syncing), external (started
+outside Rojo Manager, still controllable), blocked (another app owns the port).
+Studio is reached through the Rojo Manager bridge, installed from Settings > Agents or with setup. The user can
+turn off the Studio tools another Studio MCP already has; use that MCP's then. instanceId values are Rojo
+Manager's; to use another Studio MCP's tools on the same Studio, match its windows by placeId, or by placeName
+when placeId is 0 (a place file or new baseplate).";
 
 /// Read requests until `input` closes. Tool calls run on their own threads so pings stay responsive;
 /// finished ones are dropped, and those still running at the end are waited for.

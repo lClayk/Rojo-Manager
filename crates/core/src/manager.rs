@@ -1160,13 +1160,19 @@ impl Engine {
         self.changed();
     }
 
-    /// Disconnect Rojo in the Studio connected to the project's server, so stopping the server does
-    /// not leave Rojo there in Error. Answers that Studio, for a restart to reconnect.
+    /// Disconnect Rojo in the Studio connected to the project's server, or waiting for its first sync
+    /// to be confirmed, so stopping the server does not leave Rojo there in Error or asking about the
+    /// old server. Answers that Studio, for a restart to reconnect.
     fn disconnect_studio(&self, name: &str) -> Option<u64> {
         let state = self.lock();
         let port = state.port(name).ok()?;
         let live = state.bridges.iter().filter(|(id, report)| self.bridge_live(**id, report));
-        let studio = live.clone().find(|(_, report)| report.port == port).map(|(id, _)| *id)?;
+        let connected = live.clone().find(|(_, report)| report.port == port).map(|(id, _)| *id);
+        let confirming = || {
+            let pending = state.pending_sync(state.config.project(name)?)?;
+            pending.instance.parse().ok()
+        };
+        let studio = connected.or_else(confirming)?;
         drop(state);
         self.link.run(studio, "disconnect", json!({}), Duration::from_secs(5)).ok().map(|_| studio)
     }
@@ -3228,7 +3234,9 @@ impl ControlHandler for Control {
         let target = match (body.get("file"), body.get("baseplate"), id("placeId"), id("universeId")) {
             (Some(file), None, None, None) => {
                 let path = PathBuf::from(file.as_str().unwrap_or_default());
-                let place = path.extension().is_some_and(|ext| ext == "rbxl" || ext == "rbxlx");
+                let place = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx"));
                 if !path.is_absolute() || !place || !path.is_file() {
                     return Err(ControlError::new(
                         format!("No .rbxl or .rbxlx file at {}. Pass an absolute path.", path.display()),

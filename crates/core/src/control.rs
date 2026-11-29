@@ -319,9 +319,10 @@ impl AutoConnectServer {
     }
 }
 
-/// Worker threads of the control API. Handlers may block (a Rojo start, a Studio command), so a few
-/// run at once.
-const WORKERS: usize = 4;
+/// Worker threads of the control API. Handlers may block (a Rojo start, a Studio command, a lane
+/// build) for up to minutes, and several agents can each run one, so there are enough that a quick
+/// read still gets through. Idle ones only wait.
+const WORKERS: usize = 16;
 
 /// A tiny_http server answering every request with JSON from `answer` on worker threads.
 struct Served {

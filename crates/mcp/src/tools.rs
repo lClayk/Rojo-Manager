@@ -270,7 +270,7 @@ pub fn run(backend: &dyn Backend, name: &str, args: &Args) -> Result<String, Str
                 None | Some(Value::Null) => None,
                 Some(value) => Some(value.as_u64().filter(|v| *v > 0).ok_or("version must be a number from 1")?),
             };
-            let connect_rojo = args.get("connect_rojo") == Some(&Value::Bool(true));
+            let connect_rojo = flag(args, "connect_rojo", false)?;
             let options = StudioOptions::read(args)?;
             match project {
                 Some(project) if version.is_none() => {
@@ -293,7 +293,7 @@ pub fn run(backend: &dyn Backend, name: &str, args: &Args) -> Result<String, Str
             let (project, action) = project_action(backend, args, &choices)?;
             match action {
                 "pull" => {
-                    let body = json!({ "preview": args.get("preview") == Some(&Value::Bool(true)) });
+                    let body = json!({ "preview": flag(args, "preview", false)? });
                     // syncback reads the whole place
                     let timeout = Duration::from_secs(300);
                     text(&call(backend, "POST", &["projects", &project, "pull"], Some(&body), timeout)?)
@@ -702,7 +702,8 @@ fn run_session(backend: &dyn Backend, name: &str, action: &str, wait: bool) -> R
 fn connected_instance(backend: &dyn Backend, project: &Project) -> Option<String> {
     let instance_id = place_instance(backend, project).ok()?;
     let rojo = bridge(backend, &instance_id, "status", None).ok()?;
-    (rojo.status() == "Connected").then_some(instance_id)
+    // One waiting for its first sync to be confirmed is reconnected too, and asks again.
+    matches!(rojo.status(), "Connected" | "Confirming").then_some(instance_id)
 }
 
 /// A project after a change, plus the reconnected Rojo plugin after a restart.
@@ -905,7 +906,9 @@ fn open_unlinked(
     }
     // Checked before Studio opens or changes, as Rojo Manager refuses these only afterwards.
     let file = Path::new(text);
-    if file.is_absolute() && !(file.is_file() && file.extension().is_some_and(|ext| ext == "rbxl" || ext == "rbxlx")) {
+    let place_file =
+        file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx"));
+    if file.is_absolute() && !(file.is_file() && place_file) {
         return Err(format!("No .rbxl or .rbxlx file at {text}. Pass an absolute path."));
     }
     if options.idle_close.is_some_and(|minutes| minutes > u64::from(MAX_IDLE_CLOSE)) {
@@ -1181,7 +1184,7 @@ fn only_instance(backend: &dyn Backend) -> Result<String, String> {
         [] => Err("No Studio window with the Rojo Manager bridge is open.".into()),
         several => {
             let ids: Vec<String> = several.iter().map(|i| format!("{} ({})", i.instance_id, i.describe())).collect();
-            Err(format!("Several Studio windows are open; pass instance_id or project: {}", ids.join(", ")))
+            Err(format!("Several Studio windows are open; pass instance_id: {}", ids.join(", ")))
         }
     }
 }
@@ -1372,17 +1375,15 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// setup: the state of everything Rojo Manager needs, or one install, or finishing the window's setup.
 fn setup(backend: &dyn Backend, args: &Args) -> Result<Value, String> {
     let install = optional_string(args, "install")?;
-    let done = match args.get("done") {
-        None | Some(Value::Null) => false,
-        Some(value) => value.as_bool().ok_or("done must be true or false")?,
-    };
+    let done = flag(args, "done", false)?;
     if install.is_some() && done {
         return Err("Pass install or done, not both".into());
     }
     manager_projects(backend)?; // starts the manager if needed
     match install.as_deref() {
         None if done => call(backend, "POST", &["setup", "done"], None, CALL_TIMEOUT),
-        None => call(backend, "GET", &["setup"], None, PROJECTS_TIMEOUT),
+        // It also asks GitHub for the latest release, which can be slow.
+        None => call(backend, "GET", &["setup"], None, WAIT_TIMEOUT),
         Some(target @ ("app" | "bridge")) => call(backend, "POST", &["setup", target], None, INSTALL_TIMEOUT),
         Some(_) => Err("install must be app or bridge".into()),
     }
@@ -1390,12 +1391,18 @@ fn setup(backend: &dyn Backend, args: &Args) -> Result<Value, String> {
 
 // --------------------------------------------------------------- arguments
 
+/// A true-or-false argument, `default` when it is left out. Anything else is refused, so a
+/// misspelled preview=True never writes files.
+fn flag(args: &Args, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| format!("{key} must be true or false")),
+    }
+}
+
 /// The wait argument: true unless the agent passed false.
 fn wait(args: &Args) -> Result<bool, String> {
-    match args.get("wait") {
-        None | Some(Value::Null) => Ok(true),
-        Some(value) => value.as_bool().ok_or_else(|| "wait must be true or false".to_string()),
-    }
+    flag(args, "wait", true)
 }
 
 /// A required nonempty string argument, trimmed.
@@ -1453,6 +1460,11 @@ mod tests {
         let error = run(&fake, "rojo_server", &args(json!({"project": "TestGame", "action": "delete"})));
         assert_eq!(error.unwrap_err(), "action must be one of: start, stop, restart");
         assert!(fake.calls().is_empty());
+        // A flag that is not true or false is refused, so a preview never becomes a write.
+        let fake = Fake { projects: Script::new([json!([project("off", true)])]), ..Fake::default() };
+        let pull = json!({"project": "TestGame", "action": "pull", "preview": "True"});
+        assert_eq!(run(&fake, "rojo_session", &args(pull)).unwrap_err(), "preview must be true or false");
+        assert!(!fake.calls().iter().any(|call| call.contains("pull")));
     }
 
     #[test]
