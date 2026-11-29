@@ -296,9 +296,14 @@ mod platform {
     /// Hide a Studio and the playtest Studios it started, so `show` brings them all back.
     pub fn hide_family(pid: u32) {
         watch(pid);
-        for member in members(pid).into_iter().chain([pid]) {
+        for member in members(pid) {
             hide(member, true);
+            // Still loading: its window does not exist yet for the hide to find.
+            if hidden(member).is_none() {
+                hide_while_starting(member, Instant::now() + super::STARTUP);
+            }
         }
+        hide(pid, true);
     }
 
     /// Show Studio's main window and the windows `hide` hid, with those of the playtest Studios it
@@ -341,10 +346,16 @@ mod platform {
     }
 
     /// Keep hiding the windows a Studio opened hidden shows while it starts: until `until`, or
-    /// until it is shown or exits.
+    /// until it is shown or exits. A call while one runs for the process does nothing.
     pub fn hide_while_starting(pid: u32, until: Instant) {
         let starting = || STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        starting().push(pid);
+        {
+            let mut starting = starting();
+            if starting.contains(&pid) {
+                return; // already being hidden
+            }
+            starting.push(pid);
+        }
         std::thread::spawn(move || {
             while Instant::now() < until && !exited(pid, Duration::from_millis(100)) {
                 // Checked and hidden under the lock `show` takes first, so a show is never undone.
