@@ -74,7 +74,7 @@ Rojo Manager owns every server, so the window always shows what an agent did. Ag
 
 ## Updates and data
 
-The app checks for a newer release on launch and offers **Update now**, which installs it and restarts with the same servers running. Beta versions are GitHub pre-releases and are never offered.
+The app checks for a newer release on launch and offers **Update now**, which installs it and restarts with the same servers running. Turn on **Beta updates** in Settings to also be offered beta versions: new versions published as GitHub pre-releases a day or so before everyone else gets them.
 
 Projects and settings are in `%LOCALAPPDATA%\RojoManager` on Windows and `~/Library/Application Support/RojoManager` on macOS. The app has no account and no analytics. It contacts GitHub for releases and Roblox's public APIs to look up a place you link.
 

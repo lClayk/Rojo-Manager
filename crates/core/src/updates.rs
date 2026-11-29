@@ -75,12 +75,33 @@ fn is_newer(tag: &str, installed: &str) -> Option<bool> {
     Some(latest > current || (latest == current && beta))
 }
 
-/// Check GitHub's latest release, which never includes pre-releases, so betas are not offered.
-pub fn inspect_update(enabled: bool, installed: &str) -> UpdateStatus {
+/// Check for a newer release: GitHub's latest, which never includes pre-releases, or with `beta`,
+/// the newest one including pre-releases.
+pub fn inspect_update(enabled: bool, installed: &str, beta: bool) -> UpdateStatus {
     if !enabled {
         return status(UpdateState::Disabled, "Automatic app update checks are off.".into(), RELEASES_URL.into());
     }
-    update_status(tooling::fetch_latest_release(REPOSITORY), installed)
+    update_status(newest_release(beta), installed)
+}
+
+/// The release to offer. A beta is a pre-release with a plain version tag; promoting it to a full
+/// release then offers the same version to everyone else.
+fn newest_release(beta: bool) -> Result<Release, HttpsError> {
+    if !beta {
+        return tooling::fetch_latest_release(REPOSITORY);
+    }
+    match tooling::fetch_releases(REPOSITORY) {
+        Ok(releases) => newest(releases).ok_or_else(|| HttpsError::Transport("No release was found".into())),
+        // Out of API quota: the latest full release can still be read from its page.
+        Err(HttpsError::Status(403 | 429)) => tooling::fetch_latest_release(REPOSITORY),
+        Err(error) => Err(error),
+    }
+}
+
+/// The release with the highest plain version tag.
+fn newest(releases: Vec<Release>) -> Option<Release> {
+    let versioned = releases.into_iter().filter_map(|release| Some((stable_version(&release.tag_name)?, release)));
+    versioned.max_by_key(|(version, _)| *version).map(|(_, release)| release)
 }
 
 fn status(state: UpdateState, message: String, url: String) -> UpdateStatus {
@@ -91,8 +112,8 @@ fn status(state: UpdateState, message: String, url: String) -> UpdateStatus {
 fn update_status(release: Result<Release, HttpsError>, installed: &str) -> UpdateStatus {
     let failed =
         || status(UpdateState::Error, "Could not check for app updates. Try again later.".into(), RELEASES_URL.into());
-    let tag = match release {
-        Ok(release) => release.tag_name,
+    let (tag, beta) = match release {
+        Ok(release) => (release.tag_name, release.prerelease),
         Err(HttpsError::Status(401 | 403 | 404)) => {
             let message = "Could not access public releases. Try again later or open the release page.";
             return status(UpdateState::Unavailable, message.into(), RELEASES_URL.into());
@@ -105,7 +126,9 @@ fn update_status(release: Result<Release, HttpsError>, installed: &str) -> Updat
     // Construct the link here, never open a URL supplied by release metadata. A stable tag needs no escaping.
     let url = format!("{RELEASES_URL}/tag/{tag}");
     if newer {
-        let message = format!("Rojo Manager {} is available. Installed: {installed}.", tag.trim_start_matches('v'));
+        let beta = if beta { " beta" } else { "" };
+        let version = tag.trim_start_matches('v');
+        let message = format!("Rojo Manager {version}{beta} is available. Installed: {installed}.");
         return status(UpdateState::Outdated, message, url);
     }
     status(UpdateState::Current, format!("Rojo Manager {installed} is up to date."), url)
@@ -120,12 +143,12 @@ fn install_root(app_dir: &Path) -> &Path {
     app_dir
 }
 
-/// Download the latest release and swap it into the app's folder (`app_dir` holds the
-/// executables). On Windows, running executables are renamed aside and removed by
+/// Download the release `inspect_update` offers and swap it into the app's folder (`app_dir` holds
+/// the executables). On Windows, running executables are renamed aside and removed by
 /// `remove_replaced` on the next start. A macOS .app is replaced whole. Returns the version.
-pub fn install_latest(app_dir: &Path, installed: &str) -> Result<String, String> {
+pub fn install_latest(app_dir: &Path, installed: &str, beta: bool) -> Result<String, String> {
     let root = install_root(app_dir);
-    let release = tooling::fetch_latest_release(REPOSITORY).map_err(|_| "Could not reach GitHub. Try again later.")?;
+    let release = newest_release(beta).map_err(|_| "Could not reach GitHub. Try again later.")?;
     let tag = release.tag_name.clone();
     if is_newer(&tag, installed) != Some(true) {
         return Err(format!("Rojo Manager {installed} is up to date."));
@@ -366,8 +389,21 @@ mod tests {
         assert!(check_digest(b"data", None).is_ok());
     }
 
+    fn release(tag: &str, prerelease: bool) -> Release {
+        Release { tag_name: tag.into(), assets: Vec::new(), prerelease, from_release_page: false }
+    }
+
     fn latest(tag: &str) -> Result<Release, HttpsError> {
-        Ok(Release { tag_name: tag.into(), assets: Vec::new(), from_release_page: false })
+        Ok(release(tag, false))
+    }
+
+    #[test]
+    fn beta_updates_offer_the_newest_release_including_pre_releases() {
+        let releases = vec![release("v1.4.0", true), release("v1.3.5", false), release("v9.0.0-rc.1", true)];
+        let newest = newest(releases).unwrap();
+        assert_eq!(newest.tag_name, "v1.4.0");
+        let status = update_status(Ok(newest), "1.3.5");
+        assert_eq!(status.message, "Rojo Manager 1.4.0 beta is available. Installed: 1.3.5.");
     }
 
     #[test]
@@ -403,7 +439,7 @@ mod tests {
 
     #[test]
     fn disabled_check_does_not_use_network() {
-        assert_eq!(inspect_update(false, "0.2.0").state, UpdateState::Disabled);
+        assert_eq!(inspect_update(false, "0.2.0", true).state, UpdateState::Disabled);
     }
 
     #[test]

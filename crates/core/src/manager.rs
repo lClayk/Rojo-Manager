@@ -2725,7 +2725,7 @@ impl Engine {
             startup::set_startup(true, value).map_err(|e| format!("Could not change Windows startup: {e}"))?;
         }
         match key {
-            "app_version_check" => self.check_app_update(false, false),
+            "app_version_check" | "beta_updates" => self.check_app_update(false, false),
             "version_check" => self.check_rojo(false),
             _ => self.changed(),
         }
@@ -2775,16 +2775,17 @@ impl Engine {
     /// Check for a newer release when enabled or forced. With `install`, a newer release is installed,
     /// restarting into it; the new version's launch then rebuilds the bridge (see `refresh_bridge`).
     pub fn check_app_update(self: &Arc<Self>, force: bool, install: bool) {
-        let (revision, enabled) = {
+        let (revision, enabled, beta) = {
             let mut state = self.lock();
             state.app_update_revision += 1;
             state.app_update = None;
-            (state.app_update_revision, state.config.settings.app_version_check)
+            let settings = state.config.settings;
+            (state.app_update_revision, settings.app_version_check, settings.beta_updates)
         };
         self.changed();
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
-            let status = updates::inspect_update(enabled || force || install, crate::VERSION);
+            let status = updates::inspect_update(enabled || force || install, crate::VERSION, beta);
             let outdated = status.state == UpdateState::Outdated;
             let mut state = engine.lock();
             if state.app_update_revision != revision {
@@ -2851,7 +2852,7 @@ impl Engine {
             state.app_update = Some(installing("Downloading the update...".into()));
         }
         self.changed();
-        let result = updates::install_latest(&self.app_dir, crate::VERSION);
+        let result = updates::install_latest(&self.app_dir, crate::VERSION, self.settings().beta_updates);
         self.lock().app_update = Some(match &result {
             Ok(version) => installing(format!("Restarting into Rojo Manager {version}...")),
             Err(error) => {
@@ -3332,7 +3333,7 @@ impl ControlHandler for Control {
             Some(target) => return self.0.install_update(target),
             None => {}
         }
-        let app = updates::inspect_update(true, crate::VERSION);
+        let app = updates::inspect_update(true, crate::VERSION, self.0.settings().beta_updates);
         let plugin = tooling::studio_plugin();
         let installed = matches!(plugin, tooling::StudioPlugin::Bridge { .. });
         let bridge = match (installed, self.0.bridge_update()) {

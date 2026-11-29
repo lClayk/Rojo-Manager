@@ -152,6 +152,9 @@ pub struct Settings {
     /// Whether playtests of a Studio Rojo Manager hides keep the mouse unlocked, so Studio does not
     /// move the user's cursor to the hidden window. Only the user changes this, never an agent.
     pub keep_cursor: KeepCursor,
+    /// Offer beta versions, which are GitHub pre-releases, as updates. Only the user changes this,
+    /// never an agent.
+    pub beta_updates: bool,
 }
 
 /// The keep_cursor setting: the agent that opened a hidden Studio decides (keeping the cursor unless
@@ -202,6 +205,7 @@ impl Default for Settings {
             idle_close: true,
             remove_recovery: false,
             keep_cursor: KeepCursor::Agent,
+            beta_updates: false,
         }
     }
 }
@@ -211,9 +215,9 @@ impl Settings {
     pub const TOOLS: [&'static str; 4] = ["get_connected_instances", "execute_luau", "studio_output", "close_studio"];
 
     /// Settings agents can read but only the user changes, in the window.
-    pub const USER_ONLY: [&'static str; 2] = ["idle_close", "keep_cursor"];
+    pub const USER_ONLY: [&'static str; 3] = ["idle_close", "keep_cursor", "beta_updates"];
 
-    pub const KEYS: [&'static str; 20] = [
+    pub const KEYS: [&'static str; 21] = [
         "tray",
         "start_hidden",
         "version_check",
@@ -234,6 +238,7 @@ impl Settings {
         "backups",
         "idle_close",
         "remove_recovery",
+        "beta_updates",
     ];
 
     fn slot(&mut self, key: &str) -> Option<&mut bool> {
@@ -258,6 +263,7 @@ impl Settings {
             "backups" => &mut self.backups,
             "idle_close" => &mut self.idle_close,
             "remove_recovery" => &mut self.remove_recovery,
+            "beta_updates" => &mut self.beta_updates,
             _ => return None,
         })
     }

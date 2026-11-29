@@ -176,6 +176,9 @@ pub struct Release {
     pub tag_name: String,
     #[serde(default)]
     pub assets: Vec<Asset>,
+    /// A GitHub pre-release: a beta, offered only to those who turned beta updates on.
+    #[serde(default)]
+    pub prerelease: bool,
     /// Read from github.com's /releases/latest redirect because the API quota ran out.
     #[serde(skip)]
     pub from_release_page: bool,
@@ -204,6 +207,16 @@ pub(crate) fn fetch_latest_release(repository: &str) -> Result<Release, HttpsErr
     }
 }
 
+/// A repository's recent releases, newest first, pre-releases included and drafts left out.
+pub(crate) fn fetch_releases(repository: &str) -> Result<Vec<Release>, HttpsError> {
+    let api = format!("https://api.github.com/repos/{repository}/releases?per_page=10");
+    let value = https::get_json(&api, "application/vnd.github+json", API_TIMEOUT)?;
+    let invalid = || HttpsError::Transport("GitHub returned an invalid release list".into());
+    let items = value.as_array().ok_or_else(invalid)?;
+    let published = items.iter().filter(|item| item.get("draft") != Some(&Value::Bool(true)));
+    Ok(published.filter_map(|item| serde_json::from_value(item.clone()).ok()).collect())
+}
+
 /// A release from GitHub's API; drafts and prereleases are refused.
 fn parse_release(value: Value) -> Result<Release, String> {
     let invalid = || "GitHub returned an invalid release".to_string();
@@ -227,7 +240,8 @@ fn release_from_page(repository: &str, url: &str) -> Result<Release, String> {
     if !host.eq_ignore_ascii_case("github.com") || !matches {
         return Err(unexpected());
     }
-    Ok(Release { tag_name: percent_decode(&path[prefix.len()..]), assets: Vec::new(), from_release_page: true })
+    let tag_name = percent_decode(&path[prefix.len()..]);
+    Ok(Release { tag_name, assets: Vec::new(), prerelease: false, from_release_page: true })
 }
 
 fn percent_decode(text: &str) -> String {
@@ -783,14 +797,20 @@ mod tests {
         let asset = |name: &str, url: &str| Asset { name: name.into(), browser_download_url: url.into(), digest: None };
         let name = format!("rokit-1.2.0-{ROKIT_PLATFORM}.zip");
         let official = format!("{ROKIT_DOWNLOADS}v1.2.0/{name}");
-        let release = |assets, from_release_page| Release { tag_name: "v1.2.0".into(), assets, from_release_page };
+        let release = |assets, from_release_page| Release {
+            tag_name: "v1.2.0".into(),
+            assets,
+            prerelease: false,
+            from_release_page,
+        };
         let api = release(vec![asset("rokit-1.2.0-linux-x86_64.zip", ""), asset(&name, &official)], false);
         assert_eq!(rokit_asset(&api).unwrap().browser_download_url, official);
         assert_eq!(rokit_asset(&release(Vec::new(), true)).unwrap().browser_download_url, official);
         assert!(rokit_asset(&release(Vec::new(), false)).is_err());
         let moved = release(vec![asset(&name, "https://example.com/rokit.zip")], false);
         assert_eq!(rokit_asset(&moved).unwrap_err(), "Unexpected Rokit download location");
-        let odd = Release { tag_name: "v1.2.0/../x".into(), assets: Vec::new(), from_release_page: true };
+        let odd =
+            Release { tag_name: "v1.2.0/../x".into(), assets: Vec::new(), prerelease: false, from_release_page: true };
         assert_eq!(rokit_asset(&odd).unwrap_err(), "Unexpected Rokit stable release tag");
     }
 
