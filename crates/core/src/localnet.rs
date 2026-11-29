@@ -15,6 +15,9 @@ mod platform;
 #[path = "localnet_windows.rs"]
 mod platform;
 
+/// Every running process's ID.
+#[cfg(target_os = "macos")]
+pub(crate) use platform::pids as process_ids;
 pub use platform::{connection_owner, kill_process, listeners, parent_process, process_name, tcp_snapshot};
 
 /// The processes owning a top-level window whose title starts with `prefix`. Windows only.

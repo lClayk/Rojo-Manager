@@ -1,13 +1,17 @@
 //! One Roblox Studio process, found through its bridge's connection: open it hidden, show or hide
-//! its windows (with those of the playtest Studios it starts), and end it. A hidden Studio is muted
-//! too, unless the mute_hidden setting is off. Hiding is Windows only; elsewhere Studio opens visible.
+//! its windows (with those of the playtest Studios it starts), and end it. On Windows a hidden
+//! Studio is muted too, unless the mute_hidden setting is off. macOS hiding is in
+//! studio_process_macos.rs.
 
 use std::io;
 use std::path::Path;
 
 /// How long a Studio opened hidden has its new windows hidden: its splash and startup dialogs.
-#[cfg(windows)]
 const STARTUP: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[cfg(target_os = "macos")]
+#[path = "studio_process_macos.rs"]
+mod platform;
 
 #[cfg(windows)]
 mod platform {
@@ -456,87 +460,55 @@ mod platform {
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
-/// window and is muted, and its splash and startup dialogs are hidden too. The answer is the process
-/// it started, when Windows says (so not off Windows). Where hiding is not supported, Studio opens visible.
+/// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The answer
+/// is the process it started, when it is known.
 pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
+    let pid = platform::launch(target, hidden)?;
     #[cfg(windows)]
-    {
-        let pid = platform::launch(target, hidden)?;
-        if let Some(pid) = pid.filter(|_| hidden) {
-            platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
-            platform::watch(pid);
-        }
-        Ok(pid)
+    if let Some(pid) = pid.filter(|_| hidden) {
+        platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+        platform::watch(pid);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = hidden;
-        crate::shell::open(target).map(|()| None)
-    }
+    Ok(pid)
 }
 
 #[cfg(windows)]
 pub(crate) use platform::muted;
 
-/// Whether hiding Studio's windows is supported here.
-pub const CAN_HIDE: bool = cfg!(windows);
+/// Whether a hidden Studio can be muted here.
+pub const CAN_MUTE: bool = cfg!(windows);
 
 /// Whether `pid` is a running Roblox Studio.
 pub fn is_studio(pid: u32) -> bool {
     crate::localnet::process_name(pid).is_some_and(|name| name.to_lowercase().starts_with("robloxstudio"))
 }
 
-/// Whether this Studio's main window is hidden; None when it has none yet, or off Windows.
+/// Whether this Studio is hidden; None while it has no window to tell by yet.
 pub fn hidden(pid: u32) -> Option<bool> {
-    #[cfg(windows)]
-    return platform::hidden(pid);
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        None
-    }
+    platform::hidden(pid)
 }
 
 /// Keep the playtest Studios a hidden Studio starts hidden too, such as after Rojo Manager restarts.
-/// Repeat calls do nothing; off Windows, nothing is hidden.
+/// Repeat calls do nothing.
 pub fn watch(pid: u32) {
-    #[cfg(windows)]
-    platform::watch(pid);
-    #[cfg(not(windows))]
-    let _ = pid;
+    platform::watch(pid)
 }
 
 /// The Studio whose settings apply to this process: for a multiplayer playtest's server or client,
 /// the hidden Studio that started it; otherwise the process itself.
 pub fn root(pid: u32) -> u32 {
-    #[cfg(windows)]
-    return platform::root(pid);
-    #[cfg(not(windows))]
-    pid
+    platform::root(pid)
 }
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
-/// them. Where hiding is not supported, Studio stays visible.
+/// them where that is supported.
 pub fn set_hidden(pid: u32, hide: bool) {
-    #[cfg(windows)]
-    if hide {
-        platform::hide_family(pid)
-    } else {
-        platform::show(pid)
-    }
-    #[cfg(not(windows))]
-    let _ = (pid, hide);
+    if hide { platform::hide_family(pid) } else { platform::show(pid) }
 }
 
-/// Whether the user is working in this Studio right now. Always false off Windows.
+/// Whether the user is working in this Studio right now.
 pub fn foreground(pid: u32) -> bool {
-    #[cfg(windows)]
-    return platform::foreground(pid);
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        false
-    }
+    platform::foreground(pid)
 }
 
 /// End this Studio. It is not asked first: a place Rojo synced always has changes, so Studio would

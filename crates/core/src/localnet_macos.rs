@@ -148,7 +148,7 @@ struct Socket {
     pid: u32,
 }
 
-fn pids() -> io::Result<Vec<c_int>> {
+pub(crate) fn pids() -> io::Result<Vec<c_int>> {
     // SAFETY: a null buffer asks for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if count <= 0 {

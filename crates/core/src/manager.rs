@@ -1552,7 +1552,7 @@ impl Engine {
         Ok((id, pid))
     }
 
-    /// Open a Studio without a project. With `hidden`, it shows no window (Windows only); one whose
+    /// Open a Studio without a project. With `hidden`, it shows no window; one whose
     /// bridge has not reported in 3 minutes is shown, as something there, such as a dialog, may need
     /// the user. Answers the place file it opened, for a file or a baseplate.
     pub fn open_target(self: &Arc<Self>, target: StudioTarget, hidden: bool) -> Result<Option<PathBuf>, String> {
@@ -1592,11 +1592,10 @@ impl Engine {
         Ok(file)
     }
 
-    /// Hide or show one Studio window. Where hiding is not supported, it stays visible.
+    /// Hide or show one Studio window.
     pub fn set_studio_hidden(&self, instance: &str, hidden: bool) -> Result<(), ControlError> {
         let (id, pid) = self.bridge_process(instance)?;
         studio_process::set_hidden(pid, hidden);
-        let hidden = hidden && studio_process::CAN_HIDE;
         if let Some(report) = self.lock().bridges.get_mut(&id) {
             report.hidden = hidden;
             report.active = Instant::now();
@@ -2515,15 +2514,14 @@ impl Engine {
     }
 
     /// Open the project's place in Studio. A local place is built first when its file is missing,
-    /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window
-    /// (Windows only; elsewhere it opens visible). A Studio that already has the place open is shown
-    /// or hidden instead, where that is supported.
+    /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window. A
+    /// Studio that already has the place open is shown or hidden instead.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
         let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
         let place = project.place.clone();
         let place = place.ok_or_else(|| format!("{name} has no linked place. Set one in Rojo Manager."))?;
         let open = self.place_processes(&project);
-        if studio_process::CAN_HIDE && !open.is_empty() {
+        if !open.is_empty() {
             for pid in &open {
                 studio_process::set_hidden(*pid, hidden);
             }
