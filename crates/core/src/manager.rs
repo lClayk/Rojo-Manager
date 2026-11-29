@@ -1817,14 +1817,18 @@ impl Engine {
         let mut guard = self.lock();
         let state = &mut *guard;
         let name = output.place_name.filter(|name| output.place_id == 0 && name.len() <= MAX_PLACE_NAME);
-        // A Studio that prints is in use, such as one running a playtest. Lines go under the place of
-        // the window that printed them: a playtest of a place file names its place Game, not the file.
+        // A Studio that prints is in use, such as one running a playtest. A playtest's server names a
+        // place file's place Game, not the file, so its lines go under the place of its window.
         let now = Instant::now();
         let window = studio.and_then(|pid| state.bridges.values_mut().find(|report| report.pid == Some(pid)));
         let key = match window {
-            Some(report) => {
+            Some(report) if matches!(output.context, OutputContext::Server) => {
                 report.active = now;
                 (report.place_id, report.place_name.clone())
+            }
+            Some(report) => {
+                report.active = now;
+                (output.place_id, name)
             }
             None => {
                 let place =
