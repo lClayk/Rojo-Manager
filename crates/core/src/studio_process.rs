@@ -221,13 +221,19 @@ mod platform {
         main_window(pid).map(|window| !visible(window))
     }
 
-    /// Hide the process's visible windows. With `remember`, `show` brings the same ones back.
+    /// Hide the process's visible windows. With `remember`, `show` brings the same ones back, and the
+    /// windows are hidden when this returns; without, a starting Studio is not waited for, as it is
+    /// busy then, so all its windows are asked at once.
     pub fn hide(pid: u32, remember: bool) {
         let shown: Vec<HWND> = windows_of(pid).into_iter().filter(|window| visible(*window)).collect();
         for window in &shown {
-            // SAFETY: a plain call; a window closed meanwhile is ignored. Not waiting for Studio, which
-            // is busy while it starts, so all its windows are asked at once.
-            let _ = unsafe { ShowWindowAsync(*window, SW_HIDE) };
+            // SAFETY: plain calls; a window closed meanwhile is ignored.
+            let _ = unsafe {
+                match remember {
+                    true => ShowWindow(*window, SW_HIDE),
+                    false => ShowWindowAsync(*window, SW_HIDE),
+                }
+            };
         }
         if remember && !shown.is_empty() {
             let mut hidden = HIDDEN.lock().unwrap_or_else(|p| p.into_inner());
