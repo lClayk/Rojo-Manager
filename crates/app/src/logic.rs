@@ -322,6 +322,13 @@ pub fn merge_log(lines: &mut Vec<(u64, String)>, added: impl IntoIterator<Item =
     }
 }
 
+/// Which notice goes when too many show, given whether each stays until dismissed (a problem or an
+/// update), oldest first: the oldest info, even a new one, so info never pushes out one that stays;
+/// with none, the oldest.
+pub fn notice_to_drop(lasting: impl IntoIterator<Item = bool>) -> usize {
+    lasting.into_iter().position(|lasting| !lasting).unwrap_or(0)
+}
+
 /// The Studio plugin row in Settings > Agents.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PluginRow {
@@ -552,6 +559,13 @@ mod tests {
         let mut lines = vec![(1, "a".to_string()), (2, "b".to_string())];
         merge_log(&mut lines, [(2, "b".to_string()), (3, "c".to_string()), (4, "d".to_string())], 3);
         assert_eq!(lines.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2, 3, 4]);
+    }
+
+    #[test]
+    fn info_goes_before_lasting_notices() {
+        assert_eq!(notice_to_drop([true, false, false, false]), 1);
+        assert_eq!(notice_to_drop([true, true, true, false]), 3);
+        assert_eq!(notice_to_drop([true, true, true, true]), 0);
     }
 
     #[test]

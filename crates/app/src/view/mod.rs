@@ -1,5 +1,5 @@
-//! The window: header actions in the title bar, status banners, the project list, the notice
-//! footer, and the dialogs over it (settings, tools, logs, confirmations).
+//! The window: header actions in the title bar, status banners, the project list, notices over
+//! the footer, and the dialogs over it (settings, tools, logs, confirmations).
 
 mod logs;
 mod project_row;
@@ -30,6 +30,8 @@ mod setup;
 use settings::AgentHelp;
 
 const NOTICE: Duration = Duration::from_secs(6);
+/// The most notices shown at once; past it, info goes first (logic::notice_to_drop).
+const NOTICES: usize = 3;
 const FLASH: Duration = Duration::from_secs(2);
 
 /// Which project field an inline editor is changing.
@@ -48,6 +50,22 @@ struct Editing {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Info,
+    /// Something to act on, such as restarting Studio after a bridge update.
+    Update,
+    Problem,
+}
+
+/// A short message above the footer: info goes away on its own, the others stay until dismissed.
+struct Notice {
+    id: u64,
+    tone: Tone,
+    text: SharedString,
+    _expire: Option<Task<()>>,
+}
+
 type OnConfirm = Box<dyn FnOnce(&mut MainView, &mut Context<MainView>)>;
 
 struct Confirm {
@@ -64,8 +82,9 @@ pub struct MainView {
     focus: FocusHandle,
     /// The layer on top: 0 for the list, then Settings, Tools, Logs, and a confirmation.
     layer: u8,
-    notice: Option<SharedString>,
-    notice_timer: Option<Task<()>>,
+    /// Oldest first.
+    notices: Vec<Notice>,
+    next_notice: u64,
     /// A snapshot fetch is running; `stale` asks for one more when it lands.
     fetching: bool,
     stale: bool,
@@ -102,8 +121,8 @@ impl MainView {
             snapshot: None,
             focus,
             layer: 0,
-            notice: None,
-            notice_timer: None,
+            notices: Vec::new(),
+            next_notice: 0,
             fetching: false,
             stale: false,
             settings_open: false,
@@ -129,7 +148,9 @@ impl MainView {
     pub fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Changed => self.refresh(cx),
-            Event::Notice(message) | Event::Alert(message) => self.notify(message, cx),
+            Event::Notice(message) => self.notify(message, cx),
+            Event::Alert(message) => self.warn(message, cx),
+            Event::Update(message) => self.push_notice(Tone::Update, message.into(), cx),
             Event::Log { project, seq, line } => {
                 if let Some(logs) = self.logs.as_mut().filter(|logs| logs.name == project) {
                     logs.push(seq, line);
@@ -167,21 +188,41 @@ impl MainView {
         .detach();
     }
 
-    /// A short message in the footer for six seconds.
+    /// Show an info notice for six seconds.
     pub fn notify(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.notice = Some(message.into());
-        self.notice_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE).await;
-            this.update(cx, |this, cx| {
-                this.notice = None;
-                cx.notify();
+        self.push_notice(Tone::Info, message.into(), cx);
+    }
+
+    /// Show a problem until it is dismissed.
+    pub fn warn(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.push_notice(Tone::Problem, message.into(), cx);
+    }
+
+    /// A repeated message moves to the bottom instead of showing twice.
+    fn push_notice(&mut self, tone: Tone, text: SharedString, cx: &mut Context<Self>) {
+        let id = self.next_notice;
+        self.next_notice += 1;
+        let expire = (tone == Tone::Info).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NOTICE).await;
+                this.update(cx, |this, cx| this.dismiss_notice(id, cx)).ok();
             })
-            .ok();
-        }));
+        });
+        self.notices.retain(|notice| notice.text != text);
+        self.notices.push(Notice { id, tone, text, _expire: expire });
+        if self.notices.len() > NOTICES {
+            let lasting = self.notices.iter().map(|notice| notice.tone != Tone::Info);
+            self.notices.remove(logic::notice_to_drop(lasting));
+        }
         cx.notify();
     }
 
-    /// Run an engine call on a background thread; an error is shown as a notice, success goes to `then`.
+    fn dismiss_notice(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.notices.retain(|notice| notice.id != id);
+        cx.notify();
+    }
+
+    /// Run an engine call on a background thread; an error is shown as a problem, success goes to `then`.
     fn run<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -194,7 +235,7 @@ impl MainView {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(value) => then(this, value, cx),
-                Err(message) => this.notify(message, cx),
+                Err(message) => this.warn(message, cx),
             })
             .ok();
         })
@@ -479,7 +520,7 @@ impl MainView {
     fn answer_star(&mut self, star: bool, cx: &mut Context<Self>) {
         use rojo_manager_core::updates::REPO_URL;
         if star && rojo_manager_core::shell::open(REPO_URL).is_err() {
-            self.notify(format!("Open {REPO_URL} in your browser."), cx);
+            self.warn(format!("Open {REPO_URL} in your browser."), cx);
         }
         self.run(cx, |engine| engine.answer_star(), |_, (), _| {});
     }
@@ -596,7 +637,7 @@ impl MainView {
     fn open_author(&mut self, cx: &mut Context<Self>) {
         const AUTHOR: &str = "https://github.com/lClayk";
         if rojo_manager_core::shell::open(AUTHOR).is_err() {
-            self.notify(format!("Open {AUTHOR} in your browser."), cx);
+            self.warn(format!("Open {AUTHOR} in your browser."), cx);
         }
     }
 
@@ -606,7 +647,7 @@ impl MainView {
         let url = self.snapshot.as_ref().map(|s| s.app_update.url.clone()).unwrap_or_default();
         let url = if url.starts_with(updates::RELEASES_URL) { url } else { updates::RELEASES_URL.to_string() };
         if shell::open(&url).is_err() {
-            self.notify(format!("Open {} in your browser to download the update.", updates::RELEASES_URL), cx);
+            self.warn(format!("Open {} in your browser to download the update.", updates::RELEASES_URL), cx);
         }
     }
 
@@ -681,18 +722,45 @@ impl MainView {
             .into_any_element()
     }
 
-    fn render_footer(&self, snapshot: &Snapshot) -> Div {
+    fn render_footer(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let notices = self.notices.iter().map(|notice| {
+            let (icon, tone) = match notice.tone {
+                Tone::Info => ("info", MUTED),
+                Tone::Update => ("circle-arrow-up", BLUE),
+                Tone::Problem => ("triangle-alert", RED),
+            };
+            let id = notice.id;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .py(px(2.))
+                .pl(px(12.))
+                .pr(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(CARD))
+                .child(crate::widgets::icon(icon, 14., tone))
+                .child(div().flex_1().min_w_0().text_size(TEXT_SM).text_color(rgb(TEXT)).child(notice.text.clone()))
+                .child(
+                    Button::new(SharedString::from(format!("notice-{id}")))
+                        .icon("x")
+                        .variant(Variant::Ghost)
+                        .tip("Dismiss")
+                        .on_click(cx.listener(move |this, _, _, cx| this.dismiss_notice(id, cx))),
+                )
+        });
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(4.))
-            .px(px(20.))
+            .gap(px(6.))
+            .px(px(16.))
             .pt(px(6.))
             .pb(px(10.))
-            .text_size(TEXT_SM)
-            .when_some(self.notice.clone(), |d, notice| d.child(div().text_color(rgb(TEXT)).child(notice)))
-            .child(div().text_color(rgb(MUTED)).child(logic::summary(&snapshot.projects)))
+            .children(notices)
+            .child(div().px(px(4.)).text_size(TEXT_SM).text_color(rgb(MUTED)).child(logic::summary(&snapshot.projects)))
     }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -805,7 +873,7 @@ impl Render for MainView {
         root.child(header)
             .children(banners)
             .child(list)
-            .child(self.render_footer(&snapshot))
+            .child(self.render_footer(&snapshot, cx))
             .children((top == 0).then(|| self.render_prompt(&snapshot, cx)).flatten())
             .when(self.settings_open, |root| root.child(tabbable(top == 1, || settings::render(self, &snapshot, cx))))
             // Once, over the list; Settings has the same controls.

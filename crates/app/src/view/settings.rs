@@ -250,7 +250,13 @@ pub fn render(view: &MainView, snapshot: &Snapshot, cx: &mut Context<MainView>) 
             Some("Under a header you can collapse"),
             cx,
         ),
-        toggle(snapshot, "notifications", "Notify when a server fails", Some("While the window is closed"), cx),
+        toggle(
+            snapshot,
+            "notifications",
+            "Notifications",
+            Some("Failures and updates, while the window is closed"),
+            cx,
+        ),
         toggle(snapshot, "app_version_check", "Check for app updates on launch", None, cx),
         toggle(snapshot, "auto_update", "Install updates on launch", Some("The app and the Studio bridge"), cx),
     ]);

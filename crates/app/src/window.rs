@@ -31,6 +31,7 @@ impl AssetSource for Assets {
             "icons/chevron-down.svg" => Some(include_bytes!("../assets/icons/chevron-down.svg")),
             "icons/chevron-right.svg" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
             "icons/history.svg" => Some(include_bytes!("../assets/icons/history.svg")),
+            "icons/info.svg" => Some(include_bytes!("../assets/icons/info.svg")),
             _ => None,
         };
         match icon {

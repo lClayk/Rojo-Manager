@@ -127,7 +127,7 @@ pub struct Settings {
     pub show_aftman: bool,
     /// Color the tray icon by server state, and list it in its tooltip.
     pub tray_status: bool,
-    /// A Windows notification when a server fails while the window is closed.
+    /// A system notification for a failure or an update while the window is closed.
     pub notifications: bool,
     /// Start a server again when it crashes, a few times a minute at most.
     pub restart_crashed: bool,

@@ -208,6 +208,9 @@ pub enum Event {
     Notice(String),
     /// A problem worth a Windows notification when the window is closed, such as a crash.
     Alert(String),
+    /// An update that needs a step from the person, such as restarting Studio; worth a Windows
+    /// notification when the window is closed.
+    Update(String),
     /// A line of a project's Rojo output.
     Log { project: String, seq: u64, line: String },
     /// An app update was installed; the tray app restarts into it.
@@ -1039,7 +1042,7 @@ impl Engine {
                         Some(manager) => format!("Click {manager} to install its pinned tools."),
                         None => "Use Settings > Tools to install Rojo.".into(),
                     };
-                    engine.notice(format!("Could not start {name}. {help} See Logs for details."));
+                    engine.alert(format!("Could not start {name}. {help} See Logs for details."));
                 }
             }
         });
@@ -1210,12 +1213,12 @@ impl Engine {
         }
         match serves_project(&project) {
             None => {
-                return self.notice(format!(
+                return self.alert(format!(
                     "Port {port} is used by another application. Change the port or close that application."
                 ));
             }
             Some(false) => {
-                return self.notice(format!(
+                return self.alert(format!(
                     "Port {port} is used by a Rojo server for another project. Stop it where it was started."
                 ));
             }
@@ -1224,11 +1227,11 @@ impl Engine {
         match localnet::port_owner(port) {
             None => {}
             Some((_, image)) if !image.eq_ignore_ascii_case(&crate::executable("rojo")) => {
-                self.notice("The listener is not a Rojo process. Stop it from the application that started it.")
+                self.alert("The listener is not a Rojo process. Stop it from the application that started it.")
             }
             Some((pid, _)) => {
                 if let Err(error) = localnet::kill_process(pid) {
-                    self.notice(format!("Could not stop the existing Rojo server: {error}"));
+                    self.alert(format!("Could not stop the existing Rojo server: {error}"));
                 }
             }
         }
@@ -1264,7 +1267,7 @@ impl Engine {
                 if Instant::now() >= deadline {
                     engine.lock().restarting.remove(&name);
                     engine.changed();
-                    engine.notice(format!("{name}: port {port} is still in use, so the server was not restarted"));
+                    engine.alert(format!("{name}: port {port} is still in use, so the server was not restarted"));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -2807,9 +2810,9 @@ impl Engine {
             return;
         }
         match tooling::install_rojo_bridge() {
-            Ok(_) => self.notice("Studio bridge updated. Restart Studio to load it."),
+            Ok(_) => (self.emit)(Event::Update("Studio bridge updated. Restart Studio to load it.".into())),
             Err(error) => {
-                self.notice(format!("Could not update the Studio bridge: {error}. Use Update bridge in Settings."))
+                self.alert(format!("Could not update the Studio bridge: {error}. Use Update bridge in Settings."))
             }
         }
         self.changed();

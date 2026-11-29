@@ -107,6 +107,8 @@ struct Host {
     sink: Sink,
     control: Option<ControlServer>,
     auto_connect: Option<AutoConnectServer>,
+    /// The newer release a notification announced, so each one is announced once.
+    announced: Option<String>,
 }
 
 impl Host {
@@ -143,6 +145,7 @@ impl Host {
                 Msg::Changed => {
                     CHANGED.store(false, Ordering::SeqCst);
                     self.sync_tray(); // the tray setting may have changed through the control API
+                    self.announce_update();
                 }
                 Msg::Alert(message) => self.alert(&message),
                 Msg::Toggle(name) => {
@@ -194,6 +197,16 @@ impl Host {
         {
             tray::notify(tray, self.guid, "Rojo Manager", message);
         }
+    }
+
+    /// A notification for a newly found release, once per version, unless it installs on its own.
+    fn announce_update(&mut self) {
+        let Some(version) = self.engine.available_update() else { return };
+        if self.announced.as_ref() == Some(&version) || self.engine.settings().auto_update {
+            return;
+        }
+        self.alert(&format!("Rojo Manager {version} is available."));
+        self.announced = Some(version);
     }
 
     /// Focus the window, starting its process when it is not open.
@@ -374,7 +387,7 @@ pub fn run(launch: Launch) {
     let engine = Engine::new(config, app_dir, move |event| {
         match &event {
             Event::Changed if !CHANGED.swap(true, Ordering::SeqCst) => post(Msg::Changed),
-            Event::Alert(message) => post(Msg::Alert(message.clone())),
+            Event::Alert(message) | Event::Update(message) => post(Msg::Alert(message.clone())),
             Event::Restart => post(Msg::Restart),
             _ => {}
         }
@@ -410,6 +423,7 @@ pub fn run(launch: Launch) {
         sink,
         control,
         auto_connect,
+        announced: None,
     };
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
     // Handled once the loop runs: macOS wants the tray icon made from a running app.
