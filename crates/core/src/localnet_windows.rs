@@ -3,19 +3,18 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
-    TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_ALL,
+    TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    TerminateProcess,
+    OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows::core::PWSTR;
 
@@ -27,11 +26,15 @@ struct Row {
     pid: u32,
 }
 
+/// The largest table size a read needed so far, with room to grow. Reads start with a buffer this
+/// big, so Windows builds the table once instead of once to size it and again to fill it.
+static SIZE_HINT: AtomicU32 = AtomicU32::new(0);
+
 /// Every row of one TCP table and address family.
 fn table(family: ADDRESS_FAMILY, class: TCP_TABLE_CLASS) -> io::Result<Vec<Row>> {
+    let mut size = SIZE_HINT.load(Ordering::Relaxed);
     // u32 words keep the buffer aligned for the table, whose fields are all whole words.
-    let mut buffer: Vec<u32> = Vec::new();
-    let mut size = 0u32;
+    let mut buffer: Vec<u32> = vec![0; (size as usize).div_ceil(4)];
     // The table can grow between the size query and the read, hence the retries.
     for _ in 0..5 {
         let pointer = (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast());
@@ -43,6 +46,8 @@ fn table(family: ADDRESS_FAMILY, class: TCP_TABLE_CLASS) -> io::Result<Vec<Row>>
         if result != ERROR_INSUFFICIENT_BUFFER.0 {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
+        size = size.saturating_add(size / 4);
+        SIZE_HINT.fetch_max(size, Ordering::Relaxed);
         buffer.resize((size as usize).div_ceil(4), 0);
     }
     Err(io::Error::other("GetExtendedTcpTable kept growing"))
@@ -78,20 +83,24 @@ pub fn listeners() -> io::Result<HashMap<u16, u32>> {
 }
 
 /// (listeners(), {port: established connection count}). Counts are only read when `connections`
-/// is set (TCP_TABLE_OWNER_PID_CONNECTIONS) and include both ends of a loopback connection.
+/// is set, from the same table as the listeners (TCP_TABLE_OWNER_PID_ALL), and include both ends
+/// of a loopback connection.
 pub fn tcp_snapshot(connections: bool) -> io::Result<(HashMap<u16, u32>, HashMap<u16, u32>)> {
-    let mut established = HashMap::new();
-    if connections {
-        for family in [AF_INET, AF_INET6] {
-            for row in table(family, TCP_TABLE_OWNER_PID_CONNECTIONS)? {
-                if row.state == MIB_TCP_STATE_ESTAB.0 as u32 {
-                    *established.entry(row.local).or_insert(0) += 1;
-                    *established.entry(row.remote).or_insert(0) += 1;
-                }
+    if !connections {
+        return Ok((listeners()?, HashMap::new()));
+    }
+    let (mut listening, mut established) = (HashMap::new(), HashMap::new());
+    for family in [AF_INET, AF_INET6] {
+        for row in table(family, TCP_TABLE_OWNER_PID_ALL)? {
+            if row.state == MIB_TCP_STATE_LISTEN.0 as u32 {
+                listening.entry(row.local).or_insert(row.pid);
+            } else if row.state == MIB_TCP_STATE_ESTAB.0 as u32 {
+                *established.entry(row.local).or_insert(0) += 1;
+                *established.entry(row.remote).or_insert(0) += 1;
             }
         }
     }
-    Ok((listeners()?, established))
+    Ok((listening, established))
 }
 
 /// The process at the client end of a loopback connection: the one whose socket has local port
@@ -118,23 +127,24 @@ pub fn process_name(pid: u32) -> Option<String> {
     Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
-/// The process that started a running one, from a snapshot of the process list, or None.
+/// The process that started a running one (NtQueryInformationProcess), or None. Asks about that
+/// one process, where a snapshot of the process list would read every process.
 pub fn parent_process(pid: u32) -> Option<u32> {
-    // SAFETY: a snapshot read with a correctly sized entry, closed below.
+    // SAFETY: plain calls with an out struct of the size passed; the handle is closed below.
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        let mut parent = None;
-        while more {
-            if entry.th32ProcessID == pid {
-                parent = Some(entry.th32ParentProcessID);
-                break;
-            }
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
-        close(snapshot);
-        parent
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut info: PROCESS_BASIC_INFORMATION = std::mem::zeroed();
+        let size = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
+        let status = NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size,
+            std::ptr::null_mut(),
+        );
+        close(handle);
+        let parent = info.InheritedFromUniqueProcessId as u32;
+        (status.is_ok() && parent != 0).then_some(parent)
     }
 }
 
