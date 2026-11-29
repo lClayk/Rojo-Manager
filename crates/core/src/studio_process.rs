@@ -30,7 +30,7 @@ mod platform {
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
     };
     use windows::core::{BOOL, HSTRING, w};
 
@@ -225,8 +225,9 @@ mod platform {
     pub fn hide(pid: u32, remember: bool) {
         let shown: Vec<HWND> = windows_of(pid).into_iter().filter(|window| visible(*window)).collect();
         for window in &shown {
-            // SAFETY: a plain call; a window closed meanwhile is ignored.
-            let _ = unsafe { ShowWindow(*window, SW_HIDE) };
+            // SAFETY: a plain call; a window closed meanwhile is ignored. Not waiting for Studio, which
+            // is busy while it starts, so all its windows are asked at once.
+            let _ = unsafe { ShowWindowAsync(*window, SW_HIDE) };
         }
         if remember && !shown.is_empty() {
             let mut hidden = HIDDEN.lock().unwrap_or_else(|p| p.into_inner());
