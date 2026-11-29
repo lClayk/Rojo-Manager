@@ -54,6 +54,10 @@ mod platform {
         hidden: bool,
         /// Members shown on their own while it is hidden, which are heard.
         heard: Vec<u32>,
+        /// The jobs (key, handle) of members watched on their own before this Studio claimed them.
+        /// Windows keeps a process in its first job, so those jobs report here until they empty; a
+        /// job reports only while a handle to it is open.
+        adopted: Vec<(u32, isize)>,
     }
 
     // Job notifications, from winnt.h.
@@ -152,7 +156,7 @@ mod platform {
             // A playtest already running, as after a restart of Rojo Manager or when a shown Studio is
             // hidden: its Studios join too, so they show and hide with it and report the clients they add.
             // One still loading has no window yet for a hide to find, so it is hidden as it starts.
-            let members = descendants(pid);
+            let (members, mut adopted) = (descendants(pid), Vec::new());
             for member in &members {
                 if let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, *member) {
                     let _ = AssignProcessToJobObject(job, process);
@@ -164,10 +168,11 @@ mod platform {
                 // Watched on its own first, as when it reached a restarted Rojo Manager before
                 // this Studio did: it belongs to this family alone now.
                 if let Some(own) = families.remove(member) {
-                    let _ = CloseHandle(HANDLE(own.job as *mut _));
+                    adopted.push((*member, own.job));
+                    adopted.extend(own.adopted);
                 }
             }
-            families.insert(pid, Family { job: job.0 as isize, members, hidden: true, heard: Vec::new() });
+            families.insert(pid, Family { job: job.0 as isize, members, hidden: true, heard: Vec::new(), adopted });
         }
         crate::studio_sound::sync();
     }
@@ -211,10 +216,21 @@ mod platform {
             if waited.is_err() {
                 return; // the port itself failed
             }
-            // A Studio watched on its own before its root claimed it still reports under its own
-            // key, as Windows keeps it in its first job; it is handled as part of its root's family.
-            let (root, pid) = (root(key as u32), overlapped as usize as u32);
+            let (key, pid) = (key as u32, overlapped as usize as u32);
+            let owner = |(root, family): (&u32, &Family)| {
+                (*root == key || family.adopted.iter().any(|(adopted, _)| *adopted == key)).then_some(*root)
+            };
+            let root = families().iter().flatten().find_map(owner).unwrap_or(key);
             match message {
+                // An adopted job emptied; the family it reported to lives on.
+                ACTIVE_PROCESS_ZERO if key != root => {
+                    if let Some(family) = families().as_mut().and_then(|families| families.get_mut(&root)) {
+                        for (_, job) in family.adopted.extract_if(.., |(adopted, _)| *adopted == key) {
+                            // SAFETY: the job handle came from CreateJobObjectW and is closed once.
+                            let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
+                        }
+                    }
+                }
                 NEW_PROCESS if pid != root && super::is_studio(pid) => {
                     // A running Studio `watch` added is reported too; it is not starting.
                     let Some(new) = families().as_mut().and_then(|families| families.get_mut(&root)).map(|family| {
@@ -243,8 +259,10 @@ mod platform {
                 // process it started (such as an updater relaunching Studio) lives on.
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
                     if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
-                        // SAFETY: the job handle came from CreateJobObjectW and is closed once.
-                        let _ = unsafe { CloseHandle(HANDLE(family.job as *mut _)) };
+                        for job in family.adopted.iter().map(|(_, job)| *job).chain([family.job]) {
+                            // SAFETY: each job handle came from CreateJobObjectW and is closed once.
+                            let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
+                        }
                     }
                 }
                 _ => {}
