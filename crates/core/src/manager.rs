@@ -1811,6 +1811,27 @@ impl Engine {
         self.studio_command(instance, action, json!({})).map(|_| ()).map_err(|error| error.message)
     }
 
+    /// The Studio window a playtest's server process belongs to: the nearest of it and its parents
+    /// that a bridge reports from. A solo playtest's server runs in the window's own process, and a
+    /// multiplayer one is started by it; a window opened from another one's start page is that
+    /// one's child, so the climb stops at the first window. Else the process itself.
+    fn window_process(&self, pid: u32) -> u32 {
+        let reported = |process: u32| self.lock().bridges.values().any(|report| report.pid == Some(process));
+        let mut current = pid;
+        // A few steps at most: a reused process number must not lead around in circles.
+        for _ in 0..4 {
+            if reported(current) {
+                return current;
+            }
+            let parent = localnet::parent_process(current);
+            match parent.filter(|parent| *parent != current && studio_process::is_studio(*parent)) {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        pid
+    }
+
     /// Keep new lines of a place's Output, from the edit Studio `studio` when its process is known;
     /// the oldest go past OUTPUT_CAP.
     pub fn report_output(&self, output: StudioOutput, studio: Option<u32>) {
@@ -1820,7 +1841,10 @@ impl Engine {
         // A Studio that prints is in use, such as one running a playtest. A playtest's server names a
         // place file's place Game, not the file, so its lines go under the place of its window.
         let now = Instant::now();
-        let window = studio.and_then(|pid| state.bridges.values_mut().find(|report| report.pid == Some(pid)));
+        let window = studio.and_then(|pid| {
+            let mut live = state.bridges.iter_mut().filter(|(id, report)| self.bridge_live(**id, report));
+            live.find(|(_, report)| report.pid == Some(pid)).map(|(_, report)| report)
+        });
         let key = match window {
             Some(report) if matches!(output.context, OutputContext::Server) => {
                 report.active = now;
@@ -3133,13 +3157,11 @@ impl ControlHandler for Control {
     }
 
     fn report_output(&self, output: StudioOutput, connection: Option<(u16, u16)>) {
-        // Edit mode prints from the edit Studio itself; a multiplayer playtest's server is a process
-        // that Studio started.
         let studio = connection
             .and_then(|(client, server)| localnet::connection_owner(client, server))
             .filter(|pid| studio_process::is_studio(*pid))
             .map(|pid| match output.context {
-                OutputContext::Server => studio_process::edit_studio(pid),
+                OutputContext::Server => self.0.window_process(pid),
                 OutputContext::Edit => pid,
             });
         self.0.report_output(output, studio);

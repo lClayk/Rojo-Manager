@@ -50,7 +50,8 @@ pub fn specs(settings: Settings) -> Value {
         {
             "name": "rojo_server",
             "description": "Start, stop, or restart a project's Rojo server and wait until it answers or is gone. A \
-                connected Studio is disconnected on stop and reconnected on restart.",
+                connected Studio, or one waiting to confirm its first sync, is disconnected on stop and \
+                reconnected on restart.",
             "inputSchema": {"type": "object", "required": ["project", "action"], "additionalProperties": false,
                 "properties": {"project": {"type": "string", "description": "Project name"},
                     "action": {"type": "string", "enum": ["start", "stop", "restart"]},
