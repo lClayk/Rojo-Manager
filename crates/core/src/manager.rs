@@ -2542,6 +2542,16 @@ impl Engine {
     /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window. A
     /// Studio that already has the place open is shown or hidden instead.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
+        self.place_studio(name, hidden, true)
+    }
+
+    /// Hide the Studio windows that have the project's place open, without opening one.
+    pub fn hide_studio(&self, name: &str) -> Result<PlaceLink, String> {
+        self.place_studio(name, true, false)
+    }
+
+    /// Show or hide the Studio windows with the project's place open, or with `launch` open one.
+    fn place_studio(&self, name: &str, hidden: bool, launch: bool) -> Result<PlaceLink, String> {
         let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
         let place = project.place.clone();
         let place = place.ok_or_else(|| format!("{name} has no linked place. Set one in Rojo Manager."))?;
@@ -2559,6 +2569,9 @@ impl Engine {
             }
             self.changed();
             return Ok(place);
+        }
+        if !launch {
+            return Err(format!("{name}'s place is not open in Studio."));
         }
         let target = match &place {
             PlaceLink::Published(place) => studio::launch_uri(place),
@@ -2578,15 +2591,6 @@ impl Engine {
             self.lock().opened_hidden.insert(name.to_string(), pid);
         }
         Ok(place)
-    }
-
-    /// Hide the Studio windows that have the project's place open, without opening one.
-    pub fn hide_studio(&self, name: &str) -> Result<PlaceLink, String> {
-        let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
-        if self.place_processes(&project).is_empty() {
-            return Err(format!("{name}'s place is not open in Studio."));
-        }
-        self.open_studio(name, true)
     }
 
     /// Write what Studio holds for the project's synced instances into its files, or with `preview`
