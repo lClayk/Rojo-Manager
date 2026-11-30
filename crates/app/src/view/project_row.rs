@@ -300,19 +300,24 @@ pub fn render(
         )
         .child(place)
         .when_some(p.place.as_ref(), |d, place| {
-            let (label, tip) = match p.studio_hidden {
-                true => ("Show Studio", "An agent opened this place in a hidden Studio. Show its window.".to_string()),
-                false => ("Open Studio", format!("Open {} in Roblox Studio", place.describe())),
+            // Open the place, then hide and show the Studio that has it open.
+            let (label, tip) = match (p.studio_open, p.studio_hidden) {
+                (_, true) => ("Show Studio", "Show the hidden Studio window with this place".to_string()),
+                (true, false) => ("Hide Studio", "Hide the Studio window with this place".to_string()),
+                (false, false) => ("Open Studio", format!("Open {} in Roblox Studio", place.describe())),
             };
             d.child(tip_link(format!("studio-{}", p.name), label, tip).on_click(on_click(
                 &p.name,
                 cx,
                 |this, name, _, cx| {
-                    let shown = this.project(name).is_some_and(|p| p.studio_hidden);
+                    let (open, hidden) = this.project(name).map_or((false, false), |p| (p.studio_open, p.studio_hidden));
+                    let hide = open && !hidden;
                     let name = name.to_string();
-                    this.run(cx, move |engine| engine.open_studio(&name, false), move |this, place: PlaceLink, cx| {
-                        let verb = if shown { "Showing" } else { "Opening" };
-                        this.notify(format!("{verb} {} in Roblox Studio", place.describe()), cx)
+                    this.run(cx, move |engine| engine.open_studio(&name, hide), move |this, place: PlaceLink, cx| {
+                        if !hide {
+                            let verb = if hidden { "Showing" } else { "Opening" };
+                            this.notify(format!("{verb} {} in Roblox Studio", place.describe()), cx)
+                        }
                     });
                 },
             )))
