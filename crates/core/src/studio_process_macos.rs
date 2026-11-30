@@ -4,9 +4,11 @@
 //!
 //! A loop per hidden Studio keeps it hidden: Studio may bring itself forward while it starts, and
 //! a playtest Studio opens visible. Each is hidden again for a while after it (re)starts; a Studio
-//! that becomes visible after that was shown by the user, from the Dock, and is left visible.
+//! that becomes visible after that was shown by the user, from the Dock, and is left visible. A
+//! Studio that a hidden one starts while starting, which may be where its place opens, is hidden
+//! too, as a hidden Studio of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
 use std::io;
 use std::process::Command;
@@ -104,9 +106,14 @@ fn is_playtest(pid: u32) -> bool {
     value(&arguments, "-editpid").is_some() || value(&arguments, "-task").is_some_and(|task| task.starts_with("Start"))
 }
 
+/// The playtest Studios of a Studio, among `studios`.
+fn members_in(studios: &[u32], root: u32) -> Vec<u32> {
+    studios.iter().copied().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
+}
+
 /// The playtest Studios of a Studio.
 fn members(root: u32) -> Vec<u32> {
-    studios().into_iter().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
+    members_in(&studios(), root)
 }
 
 /// Hide an app unless it already is.
@@ -116,23 +123,39 @@ fn hide(pid: u32) {
 
 /// Keep a hidden Studio and its playtest Studios hidden until it is shown, hidden again (which
 /// starts a new loop), or exits. Each is hidden again until `settle` after it starts; a playtest
-/// starting extends the Studio's time too, as starting one may bring it forward. Checks twice a
-/// second during those times and once a second otherwise, for new playtests.
+/// starting extends the Studio's time too, as starting one may bring it forward. During those
+/// times it hides ten times a second, so a window that comes forward is gone again quickly, and
+/// looks for new Studios twice a second; otherwise it looks once a second, for new playtests.
 fn keep_hidden(this: (u32, u64), settle: Duration) {
     let root = this.0;
     let mut until = Instant::now() + settle;
+    let running = studios();
     // When each playtest Studio stops being hidden again. One already running, as when a Studio
     // is hidden mid-playtest or a restarted Rojo Manager takes over, is not starting.
-    let mut seen: HashMap<u32, Instant> = members(root).into_iter().map(|member| (member, until)).collect();
+    let mut seen: HashMap<u32, Instant> = members_in(&running, root).into_iter().map(|m| (m, until)).collect();
+    // The Studios looked at for being one this Studio started while starting.
+    let mut known: HashSet<u32> = running.into_iter().collect();
+    let mut scan = Instant::now();
     while super::is_studio(root) {
         let now = Instant::now();
-        let members = members(root);
-        seen.retain(|member, _| members.contains(member));
-        for member in &members {
-            seen.entry(*member).or_insert_with(|| {
-                until = until.max(now + super::STARTUP);
-                now + super::STARTUP
-            });
+        let mut started = Vec::new();
+        // Listing the Studios reads every process, so it runs less often than hiding.
+        if now >= scan {
+            scan = now + Duration::from_millis(500);
+            let studios = studios();
+            let members = members_in(&studios, root);
+            seen.retain(|member, _| members.contains(member));
+            started = studios
+                .into_iter()
+                .filter(|pid| known.insert(*pid) && now < until)
+                .filter(|pid| !members.contains(pid) && !is_playtest(*pid) && descends(*pid, root))
+                .collect();
+            for member in members {
+                seen.entry(member).or_insert_with(|| {
+                    until = until.max(now + super::STARTUP);
+                    now + super::STARTUP
+                });
+            }
         }
         let roots = hidden_roots();
         if !roots.contains(&this) {
@@ -153,7 +176,10 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
             _ => {}
         }
         drop(roots);
-        std::thread::sleep(Duration::from_millis(if now < until { 500 } else { 1000 }));
+        for pid in started {
+            keep(pid, super::STARTUP, false);
+        }
+        std::thread::sleep(Duration::from_millis(if now < until { 100 } else { 1000 }));
     }
     hidden_roots().retain(|entry| *entry != this);
 }
