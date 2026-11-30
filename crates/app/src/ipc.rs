@@ -166,7 +166,8 @@ pub fn serve(engine: &Arc<Engine>, call: Call) -> Result<Value, String> {
                 missing => format!("restored {}, {missing} had no parent left", count("restored")),
             }
         })),
-        Call::OpenStudio { name, hidden } => json(engine.open_studio(&name, hidden)),
+        Call::OpenStudio { name, hidden: false } => json(engine.open_studio(&name, false)),
+        Call::OpenStudio { name, hidden: true } => json(engine.hide_studio(&name)),
         Call::Pull { name, preview } => json(engine.pull(&name, preview)),
         Call::OpenFolder { name } => json(engine.open_folder(&name)),
         Call::SetSetting { key, value } => json(engine.set_setting(&key, value)),
@@ -307,7 +308,7 @@ impl Client {
     pub fn restore_backup(&self, name: &str, id: &str) -> Result<String, String> {
         self.call(Call::RestoreBackup { name: name.into(), id: id.into() })
     }
-    /// Open the place in Studio, or show (or with `hidden`, hide) the Studio that has it open.
+    /// Open the place in Studio, or show the Studio that has it open; with `hidden`, only hide that Studio.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
         self.call(Call::OpenStudio { name: name.into(), hidden })
     }

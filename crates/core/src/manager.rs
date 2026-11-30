@@ -2580,6 +2580,15 @@ impl Engine {
         Ok(place)
     }
 
+    /// Hide the Studio windows that have the project's place open, without opening one.
+    pub fn hide_studio(&self, name: &str) -> Result<PlaceLink, String> {
+        let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
+        if self.place_processes(&project).is_empty() {
+            return Err(format!("{name}'s place is not open in Studio."));
+        }
+        self.open_studio(name, true)
+    }
+
     /// Write what Studio holds for the project's synced instances into its files, or with `preview`
     /// list what that would change. The place must be open in a Studio with the bridge.
     pub fn pull(self: &Arc<Self>, name: &str, preview: bool) -> Result<Pulled, String> {
