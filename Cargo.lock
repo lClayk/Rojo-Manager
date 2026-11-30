@@ -5852,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "rojo-manager"
-version = "1.4.5"
+version = "1.4.75"
 dependencies = [
  "async-channel",
  "dispatch2",
@@ -5872,7 +5872,7 @@ dependencies = [
 
 [[package]]
 name = "rojo-manager-core"
-version = "1.4.5"
+version = "1.4.75"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -5894,7 +5894,7 @@ dependencies = [
 
 [[package]]
 name = "rojo-manager-installer"
-version = "1.4.5"
+version = "1.4.75"
 dependencies = [
  "rojo-manager-core",
  "serde",
@@ -5904,7 +5904,7 @@ dependencies = [
 
 [[package]]
 name = "rojo-manager-mcp"
-version = "1.4.5"
+version = "1.4.75"
 dependencies = [
  "rojo-manager-core",
  "serde",
