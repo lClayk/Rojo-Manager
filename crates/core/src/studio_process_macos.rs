@@ -4,14 +4,12 @@
 //!
 //! A loop per hidden Studio keeps it hidden: Studio may bring itself forward while it starts, and
 //! a playtest Studio opens visible. Each is hidden again for a while after it (re)starts; a Studio
-//! that becomes visible after that was shown by the user, from the Dock, and is left visible. A
-//! Studio that a hidden one starts while starting, which may be where its place opens, is hidden
-//! too, as a hidden Studio of its own.
+//! that becomes visible after that was shown by the user, from the Dock, and is left visible.
 //!
 //! The loops wake the moment an app starts or unhides, as NSWorkspace tells it, so a Studio that
 //! shows itself is hidden again at once; they also check on a timer for what no notice tells.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::process::Command;
@@ -32,6 +30,10 @@ use objc2_foundation::{NSKeyValueObservingOptions, NSObjectNSKeyValueObserverReg
 /// background, and when it raises a window. These turn both off, for the Studio opened hidden and
 /// the playtest Studios it starts, which inherit them.
 const QUIET_QT: [&str; 2] = ["QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1", "QT_MAC_SET_RAISE_PROCESS=0"];
+
+/// Studio's bundle. Its link handler and its installer are apps of their own, with process names
+/// like Studio's.
+const STUDIO: &str = "com.Roblox.RobloxStudio";
 
 /// How many app changes were heard: an app starting or unhiding. The loops wait on it.
 static CHANGES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -125,16 +127,16 @@ fn with_app<T>(pid: u32, f: impl FnOnce(&NSRunningApplication) -> T) -> Option<T
     })
 }
 
-/// The running Studios, apart from Roblox's installer, which updates Studio and starts it.
+/// The running Studios.
 fn studios() -> Vec<u32> {
-    let studio = |pid: &u32| {
-        crate::localnet::process_name(*pid).is_some_and(|name| {
-            let name = name.to_lowercase();
-            name.starts_with("robloxstudio") && !name.contains("installer")
-        })
-    };
     let pids = crate::localnet::process_ids().unwrap_or_default();
-    pids.into_iter().map(|pid| pid as u32).filter(studio).collect()
+    pids.into_iter().map(|pid| pid as u32).filter(|pid| super::is_studio(*pid)).collect()
+}
+
+/// Whether a process is the Studio app itself, rather than its link handler or installer.
+fn is_studio_app(pid: u32) -> bool {
+    let id = with_app(pid, |app| app.bundleIdentifier().map(|id| id.to_string())).flatten();
+    id.is_some_and(|id| id.eq_ignore_ascii_case(STUDIO))
 }
 
 /// A process's command line arguments (sysctl KERN_PROCARGS2); empty when they cannot be read.
@@ -200,14 +202,9 @@ fn is_playtest(pid: u32) -> bool {
     value(&arguments, "-editpid").is_some() || value(&arguments, "-task").is_some_and(|task| task.starts_with("Start"))
 }
 
-/// The playtest Studios of a Studio, among `studios`.
-fn members_in(studios: &[u32], root: u32) -> Vec<u32> {
-    studios.iter().copied().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
-}
-
 /// The playtest Studios of a Studio.
 fn members(root: u32) -> Vec<u32> {
-    members_in(&studios(), root)
+    studios().into_iter().filter(|pid| *pid != root && belongs_to(*pid, root)).collect()
 }
 
 /// Hide an app. Asked even when it reads as hidden, as that can be stale off the main thread.
@@ -224,22 +221,13 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
     let root = this.0;
     let mut heard = changes();
     let mut until = Instant::now() + settle;
-    let running = studios();
     // When each playtest Studio stops being hidden again. One already running, as when a Studio
     // is hidden mid-playtest or a restarted Rojo Manager takes over, is not starting.
-    let mut seen: HashMap<u32, Instant> = members_in(&running, root).into_iter().map(|m| (m, until)).collect();
-    // The Studios looked at for being one this Studio started while starting.
-    let mut known: HashSet<u32> = running.into_iter().collect();
+    let mut seen: HashMap<u32, Instant> = members(root).into_iter().map(|member| (member, until)).collect();
     while super::is_studio(root) {
         let now = Instant::now();
-        let studios = studios();
-        let members = members_in(&studios, root);
+        let members = members(root);
         seen.retain(|member, _| members.contains(member));
-        let started: Vec<u32> = studios
-            .into_iter()
-            .filter(|pid| known.insert(*pid) && now < until)
-            .filter(|pid| !members.contains(pid) && !is_playtest(*pid) && descends(*pid, root))
-            .collect();
         for member in members {
             seen.entry(member).or_insert_with(|| {
                 until = until.max(now + super::STARTUP);
@@ -265,9 +253,6 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
             _ => {}
         }
         drop(roots);
-        for pid in started {
-            keep(pid, super::STARTUP, false);
-        }
         wait_for_change(&mut heard, Duration::from_millis(if now < until { 500 } else { 1000 }));
     }
     hidden_roots().retain(|entry| *entry != this);
@@ -291,8 +276,7 @@ fn keep(root: u32, settle: Duration, again: bool) {
 }
 
 /// Open a file or link; with `hidden`, Studio is hidden as it starts. Answers the Studio process
-/// it started when hidden, found as the Studio app that was not running before, as Studio may hand
-/// a place to a new process of its own, and a link may start the installer first.
+/// it started when hidden, found as the Studio app that was not running before.
 pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     if !hidden {
         return crate::shell::open(target).map(|()| None);
@@ -303,21 +287,30 @@ pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     let _launching = LAUNCHING.lock().unwrap_or_else(|p| p.into_inner());
     let before = studios();
     let mut heard = changes();
+    // A link would go to Studio's link handler, which starts Studio visible through macOS and
+    // exits. So Studio gets the link itself, as the handler passes it.
+    let what = match target.starts_with("roblox-studio:") {
+        true => vec!["-b", STUDIO, "--args", "-protocolString", target, "-protocolHandlerLaunch"],
+        false => vec![target],
+    };
     // `-n` starts a Studio of its own, as Studio does for each place, so `-j` launches it hidden
     // even while another Studio runs; `-g` leaves the app in front where it is.
-    let quiet = QUIET_QT.iter().flat_map(|variable| ["--env", variable]);
-    let mut status = Command::new("open").args(["-n", "-j", "-g"]).args(quiet).arg(target).status()?;
+    let open = |quiet: bool| {
+        let quiet = QUIET_QT.iter().filter(|_| quiet).flat_map(|variable| ["--env", variable]);
+        Command::new("open").args(["-n", "-j", "-g"]).args(quiet).args(&what).status()
+    };
+    let mut status = open(true)?;
     if !status.success() {
         // An `open` too old for --env fails before it opens anything.
-        status = Command::new("open").args(["-n", "-j", "-g", target]).status()?;
+        status = open(false)?;
     }
     if !status.success() {
         return Err(io::Error::other(format!("open exited with {status}")));
     }
     let deadline = Instant::now() + super::STARTUP;
     while Instant::now() < deadline {
-        // An app, not a helper process, and not a playtest another Studio starts meanwhile.
-        let new = |pid: &u32| !before.contains(pid) && !is_playtest(*pid) && with_app(*pid, |_| ()).is_some();
+        // Not a playtest another Studio starts meanwhile.
+        let new = |pid: &u32| !before.contains(pid) && !is_playtest(*pid) && is_studio_app(*pid);
         if let Some(pid) = studios().into_iter().find(new) {
             keep(pid, super::STARTUP, true);
             return Ok(Some(pid));
