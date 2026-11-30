@@ -85,9 +85,10 @@ pub enum Call {
         universe_id: u64,
         collapsed: bool,
     },
-    /// Show a hidden Studio window that belongs to no project.
-    ShowStudio {
+    /// Hide or show a Studio window that belongs to no project.
+    SetStudioHidden {
         instance: String,
+        hidden: bool,
     },
     FinishSetup,
     SetKeepCursor {
@@ -165,12 +166,15 @@ pub fn serve(engine: &Arc<Engine>, call: Call) -> Result<Value, String> {
                 missing => format!("restored {}, {missing} had no parent left", count("restored")),
             }
         })),
-        Call::OpenStudio { name, hidden } => json(engine.open_studio(&name, hidden)),
+        Call::OpenStudio { name, hidden: false } => json(engine.open_studio(&name, false)),
+        Call::OpenStudio { name, hidden: true } => json(engine.hide_studio(&name)),
         Call::Pull { name, preview } => json(engine.pull(&name, preview)),
         Call::OpenFolder { name } => json(engine.open_folder(&name)),
         Call::SetSetting { key, value } => json(engine.set_setting(&key, value)),
         Call::SetCollapsed { universe_id, collapsed } => json(engine.set_collapsed(universe_id, collapsed)),
-        Call::ShowStudio { instance } => json(engine.set_studio_hidden(&instance, false).map_err(|e| e.message)),
+        Call::SetStudioHidden { instance, hidden } => {
+            json(engine.set_studio_hidden(&instance, hidden).map_err(|e| e.message))
+        }
         Call::FinishSetup => json(engine.finish_setup()),
         Call::SetKeepCursor { choice } => json(engine.set_keep_cursor(choice)),
         Call::AnswerStar => json(engine.answer_star()),
@@ -304,7 +308,7 @@ impl Client {
     pub fn restore_backup(&self, name: &str, id: &str) -> Result<String, String> {
         self.call(Call::RestoreBackup { name: name.into(), id: id.into() })
     }
-    /// Open the place in Studio, or show (or with `hidden`, hide) the Studio that has it open.
+    /// Open the place in Studio, or show the Studio that has it open; with `hidden`, only hide that Studio.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
         self.call(Call::OpenStudio { name: name.into(), hidden })
     }
@@ -321,8 +325,8 @@ impl Client {
     pub fn set_collapsed(&self, universe_id: u64, collapsed: bool) -> Result<(), String> {
         self.call(Call::SetCollapsed { universe_id, collapsed })
     }
-    pub fn show_studio(&self, instance: &str) -> Result<(), String> {
-        self.call(Call::ShowStudio { instance: instance.into() })
+    pub fn set_studio_hidden(&self, instance: &str, hidden: bool) -> Result<(), String> {
+        self.call(Call::SetStudioHidden { instance: instance.into(), hidden })
     }
     pub fn finish_setup(&self) -> Result<(), String> {
         self.call(Call::FinishSetup)

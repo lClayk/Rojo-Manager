@@ -166,18 +166,20 @@ pub struct Snapshot {
     pub setup: bool,
     /// Ask for a star on GitHub; see `star_due`.
     pub star_prompt: bool,
-    /// Studio windows open hidden that belong to no project, such as one an agent opened for a
-    /// place ID; the window offers to show them.
-    pub hidden_studios: Vec<HiddenStudio>,
+    /// Studio windows that belong to no project and have been hidden, such as one an agent opened
+    /// for a place ID; the window offers to show them, and to hide them again.
+    pub lone_studios: Vec<LoneStudio>,
 }
 
-/// A hidden Studio window that belongs to no project.
+/// A Studio window that belongs to no project and has been hidden.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HiddenStudio {
+pub struct LoneStudio {
     /// Its bridge's instanceId.
     pub instance: String,
     /// "place 123", or the name of an unpublished place.
     pub place: String,
+    /// Its window is hidden now.
+    pub hidden: bool,
 }
 
 /// What an agent opens in Studio without a project.
@@ -486,6 +488,9 @@ struct BridgeReport {
     closing: bool,
     /// Its Studio's window is hidden, as of its last poll.
     hidden: bool,
+    /// Its window has been hidden since this bridge first reported, so once shown it can be hidden
+    /// again from the window.
+    was_hidden: bool,
     /// Minutes of nothing happening after which its Studio is closed, set by an agent for a Studio
     /// whose place no project links (a project's own idle close applies to the others).
     idle_close: Option<u32>,
@@ -910,14 +915,16 @@ impl Engine {
         let state = self.lock();
         let projects = state.config.projects.iter().filter_map(|p| Self::view(&state, &p.name)).collect();
         let setup = !state.config.setup_done;
-        let mut hidden_studios: Vec<(u64, HiddenStudio)> = state
+        let mut lone_studios: Vec<(u64, LoneStudio)> = state
             .bridges
             .iter()
-            .filter(|(id, report)| report.hidden && self.bridge_live(**id, report))
+            .filter(|(id, report)| report.was_hidden && self.bridge_live(**id, report))
             .filter(|(_, report)| state.project_for(report.place_id, report.place_name.as_deref()).is_none())
-            .map(|(id, report)| (*id, HiddenStudio { instance: id.to_string(), place: report.describe() }))
+            .map(|(id, report)| {
+                (*id, LoneStudio { instance: id.to_string(), place: report.describe(), hidden: report.hidden })
+            })
             .collect();
-        hidden_studios.sort_by_key(|(id, _)| *id);
+        lone_studios.sort_by_key(|(id, _)| *id);
         Snapshot {
             version: crate::VERSION,
             projects,
@@ -949,7 +956,7 @@ impl Engine {
             // One question at a time.
             star_prompt: !state.setup_this_run && star_due(&state.config, unix_now()),
             setup,
-            hidden_studios: hidden_studios.into_iter().map(|(_, studio)| studio).collect(),
+            lone_studios: lone_studios.into_iter().map(|(_, studio)| studio).collect(),
         }
     }
 
@@ -1374,6 +1381,7 @@ impl Engine {
                 (false, before, reported) => before.or(reported).unwrap_or(now),
             };
             let closing = before.is_some_and(|report| report.closing);
+            let was_hidden = hidden || before.is_some_and(|report| report.was_hidden);
             // A bridge that reported before Rojo Manager restarted gets back what an agent set on it.
             let restored = if before.is_none() { state.restored.remove(&id) } else { None };
             let before = state.bridges.get(&id);
@@ -1437,6 +1445,7 @@ impl Engine {
                 active,
                 closing: closing || idle.is_some() || outdated.is_some(),
                 hidden,
+                was_hidden,
                 idle_close: own_idle_close,
                 keep_cursor,
                 file,
@@ -1606,6 +1615,7 @@ impl Engine {
         studio_process::set_hidden(pid, hidden);
         if let Some(report) = self.lock().bridges.get_mut(&id) {
             report.hidden = hidden;
+            report.was_hidden |= hidden;
             report.active = Instant::now();
         }
         self.changed();
@@ -2532,6 +2542,16 @@ impl Engine {
     /// so what Studio saves into it is kept. With `hidden`, Studio opens without showing a window. A
     /// Studio that already has the place open is shown or hidden instead.
     pub fn open_studio(&self, name: &str, hidden: bool) -> Result<PlaceLink, String> {
+        self.place_studio(name, hidden, true)
+    }
+
+    /// Hide the Studio windows that have the project's place open, without opening one.
+    pub fn hide_studio(&self, name: &str) -> Result<PlaceLink, String> {
+        self.place_studio(name, true, false)
+    }
+
+    /// Show or hide the Studio windows with the project's place open, or with `launch` open one.
+    fn place_studio(&self, name: &str, hidden: bool, launch: bool) -> Result<PlaceLink, String> {
         let project = self.lock().config.project(name).cloned().ok_or_else(|| missing(name))?;
         let place = project.place.clone();
         let place = place.ok_or_else(|| format!("{name} has no linked place. Set one in Rojo Manager."))?;
@@ -2544,10 +2564,14 @@ impl Engine {
                 self.lock().bridges.values_mut().filter(|report| report.pid.is_some_and(|p| open.contains(&p)))
             {
                 report.hidden = hidden;
+                report.was_hidden |= hidden;
                 report.active = Instant::now();
             }
             self.changed();
             return Ok(place);
+        }
+        if !launch {
+            return Err(format!("{name}'s place is not open in Studio."));
         }
         let target = match &place {
             PlaceLink::Published(place) => studio::launch_uri(place),

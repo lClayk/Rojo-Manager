@@ -558,17 +558,22 @@ impl MainView {
                     .on_click(cx.listener(|this, _, _, cx| this.tool_job(Job::Bridge { tool: "Rojo".into() }, cx))),
             ));
         }
-        // A hidden Studio that no project row can show, such as one an agent opened for a place ID.
-        for studio in &snapshot.hidden_studios {
-            let instance = studio.instance.clone();
+        // A hidden Studio that no project row can show or hide, such as one an agent opened for a
+        // place ID. Once shown it keeps its banner, to be hidden again.
+        for studio in &snapshot.lone_studios {
+            let (instance, hide) = (studio.instance.clone(), !studio.hidden);
+            let (icon, message, label) = match hide {
+                true => ("eye", format!("Studio with {} is open", studio.place), "Hide"),
+                false => ("eye-off", format!("Studio with {} is open without a window", studio.place), "Show"),
+            };
             banners.push(Self::banner(
-                "eye-off",
+                icon,
                 MUTED,
-                format!("Studio with {} is open without a window", studio.place),
-                Button::new(format!("show-studio-{instance}")).label("Show").on_click(cx.listener(
+                message,
+                Button::new(format!("studio-hidden-{instance}")).label(label).on_click(cx.listener(
                     move |this, _, _, cx| {
                         let instance = instance.clone();
-                        this.run(cx, move |engine| engine.show_studio(&instance), |_, (), _| {});
+                        this.run(cx, move |engine| engine.set_studio_hidden(&instance, hide), |_, (), _| {});
                     },
                 )),
             ));
