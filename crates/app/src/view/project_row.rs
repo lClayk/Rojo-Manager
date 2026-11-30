@@ -306,21 +306,17 @@ pub fn render(
                 (true, false) => ("Hide Studio", "Hide the Studio window with this place".to_string()),
                 (false, false) => ("Open Studio", format!("Open {} in Roblox Studio", place.describe())),
             };
-            d.child(tip_link(format!("studio-{}", p.name), label, tip).on_click(on_click(
-                &p.name,
-                cx,
-                |this, name, _, cx| {
-                    let (open, hidden) = this.project(name).map_or((false, false), |p| (p.studio_open, p.studio_hidden));
-                    let hide = open && !hidden;
-                    let name = name.to_string();
-                    this.run(cx, move |engine| engine.open_studio(&name, hide), move |this, place: PlaceLink, cx| {
-                        if !hide {
-                            let verb = if hidden { "Showing" } else { "Opening" };
-                            this.notify(format!("{verb} {} in Roblox Studio", place.describe()), cx)
-                        }
-                    });
-                },
-            )))
+            // What the label says, not what a newer snapshot says, so a click never does another thing.
+            let (name, hidden, hide) = (p.name.clone(), p.studio_hidden, p.studio_open && !p.studio_hidden);
+            d.child(tip_link(format!("studio-{}", p.name), label, tip).on_click(cx.listener(move |this, _, _, cx| {
+                let name = name.clone();
+                this.run(cx, move |engine| engine.open_studio(&name, hide), move |this, place: PlaceLink, cx| {
+                    if !hide {
+                        let verb = if hidden { "Showing" } else { "Opening" };
+                        this.notify(format!("{verb} {} in Roblox Studio", place.describe()), cx)
+                    }
+                });
+            })))
             // Shown while it is set or the place is open, so the links of other rows fit one line,
             // and not at all while Settings has idle close off.
             .when(snapshot.settings.idle_close && (p.idle_close.is_some() || p.studio_open), |d| d.child(idle_close))
