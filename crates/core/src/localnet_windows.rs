@@ -26,9 +26,11 @@ struct Row {
     pid: u32,
 }
 
-/// The largest table size a read needed so far, with room to grow. Reads start with a buffer this
-/// big, so Windows builds the table once instead of once to size it and again to fill it.
+/// The largest table size a read needed so far, with room to grow, up to MAX_HINT. Reads start with
+/// a buffer this big, so Windows builds the table once instead of once to size it and again to fill
+/// it. The cap keeps a burst of connections from making every later read allocate for it.
 static SIZE_HINT: AtomicU32 = AtomicU32::new(0);
+const MAX_HINT: u32 = 64 * 1024;
 
 /// Every row of one TCP table and address family.
 fn table(family: ADDRESS_FAMILY, class: TCP_TABLE_CLASS) -> io::Result<Vec<Row>> {
@@ -47,7 +49,7 @@ fn table(family: ADDRESS_FAMILY, class: TCP_TABLE_CLASS) -> io::Result<Vec<Row>>
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         size = size.saturating_add(size / 4);
-        SIZE_HINT.fetch_max(size, Ordering::Relaxed);
+        SIZE_HINT.fetch_max(size.min(MAX_HINT), Ordering::Relaxed);
         buffer.resize((size as usize).div_ceil(4), 0);
     }
     Err(io::Error::other("GetExtendedTcpTable kept growing"))
