@@ -84,4 +84,4 @@ cargo run -p rojo-manager
 
 Report security problems privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
-By contributing, you agree that your work is licensed under the [MIT license](LICENSE), or the [MPL-2.0](rojo_bridge/LICENSE) for files in `rojo_bridge`.
+By contributing, you agree that your work is licensed under the [GPL-3.0](LICENSE), or the [MPL-2.0](rojo_bridge/LICENSE) for files in `rojo_bridge`.
