@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_ALL,
-    TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 use windows::Win32::System::Threading::{
@@ -83,24 +83,20 @@ pub fn listeners() -> io::Result<HashMap<u16, u32>> {
 }
 
 /// (listeners(), {port: established connection count}). Counts are only read when `connections`
-/// is set, from the same table as the listeners (TCP_TABLE_OWNER_PID_ALL), and include both ends
-/// of a loopback connection.
+/// is set (TCP_TABLE_OWNER_PID_CONNECTIONS) and include both ends of a loopback connection.
 pub fn tcp_snapshot(connections: bool) -> io::Result<(HashMap<u16, u32>, HashMap<u16, u32>)> {
-    if !connections {
-        return Ok((listeners()?, HashMap::new()));
-    }
-    let (mut listening, mut established) = (HashMap::new(), HashMap::new());
-    for family in [AF_INET, AF_INET6] {
-        for row in table(family, TCP_TABLE_OWNER_PID_ALL)? {
-            if row.state == MIB_TCP_STATE_LISTEN.0 as u32 {
-                listening.entry(row.local).or_insert(row.pid);
-            } else if row.state == MIB_TCP_STATE_ESTAB.0 as u32 {
-                *established.entry(row.local).or_insert(0) += 1;
-                *established.entry(row.remote).or_insert(0) += 1;
+    let mut established = HashMap::new();
+    if connections {
+        for family in [AF_INET, AF_INET6] {
+            for row in table(family, TCP_TABLE_OWNER_PID_CONNECTIONS)? {
+                if row.state == MIB_TCP_STATE_ESTAB.0 as u32 {
+                    *established.entry(row.local).or_insert(0) += 1;
+                    *established.entry(row.remote).or_insert(0) += 1;
+                }
             }
         }
     }
-    Ok((listening, established))
+    Ok((listeners()?, established))
 }
 
 /// The process at the client end of a loopback connection: the one whose socket has local port
