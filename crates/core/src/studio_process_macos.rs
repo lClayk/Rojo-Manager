@@ -7,16 +7,104 @@
 //! that becomes visible after that was shown by the user, from the Dock, and is left visible. A
 //! Studio that a hidden one starts while starting, which may be where its place opens, is hidden
 //! too, as a hidden Studio of its own.
+//!
+//! The loops wake the moment an app starts or unhides, as NSWorkspace tells it, so a Studio that
+//! shows itself is hidden again at once; they also check on a timer for what no notice tells.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::io;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{AnyThread, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification,
+};
+use objc2_foundation::{NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, ns_string};
+
+/// Qt, which Studio is built on, brings an app forward when it finishes starting in the
+/// background, and when it raises a window. These turn both off, for the Studio opened hidden and
+/// the playtest Studios it starts, which inherit them.
+const QUIET_QT: [&str; 2] = ["QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1", "QT_MAC_SET_RAISE_PROCESS=0"];
+
+/// How many app changes were heard: an app starting or unhiding. The loops wait on it.
+static CHANGES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and Listener does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "RojoManagerStudioListener"]
+    struct Listener;
+
+    impl Listener {
+        /// NSWorkspace's notices that an app finished starting or was unhidden.
+        #[unsafe(method(changed:))]
+        fn changed(&self, _notification: &AnyObject) {
+            heard();
+        }
+
+        /// NSWorkspace's running apps changed, as when an app starts, before it has a window.
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe(
+            &self,
+            _path: Option<&AnyObject>,
+            _object: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            heard();
+        }
+    }
+);
+
+fn heard() {
+    let (count, changed) = &CHANGES;
+    *count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+    changed.notify_all();
+}
+
+/// The number of app changes heard so far, for `wait_for_change`.
+fn changes() -> u64 {
+    *CHANGES.0.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Wait until an app change is heard after the `seen` one, or `timeout` passes.
+fn wait_for_change(seen: &mut u64, timeout: Duration) {
+    let (count, changed) = &CHANGES;
+    let count = count.lock().unwrap_or_else(|p| p.into_inner());
+    let count = changed.wait_timeout_while(count, timeout, |count| *count == *seen);
+    *seen = *count.unwrap_or_else(|p| p.into_inner()).0;
+}
+
+/// Start hearing app changes, once. The notices come on the main thread, which runs AppKit's
+/// loop; the listener lives as long as the app.
+fn listen() {
+    static LISTENING: Once = Once::new();
+    LISTENING.call_once(|| {
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: NSObject's init on a freshly allocated object.
+            let listener: Retained<Listener> = unsafe { msg_send![Listener::alloc(), init] };
+            let workspace = NSWorkspace::sharedWorkspace();
+            let center = workspace.notificationCenter();
+            // SAFETY: the listener answers `changed:` and the key-value method, and is never freed.
+            unsafe {
+                for name in [NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidUnhideApplicationNotification] {
+                    center.addObserver_selector_name_object(&listener, sel!(changed:), Some(name), None);
+                }
+                let options = NSKeyValueObservingOptions::empty();
+                let path = ns_string!("runningApplications");
+                workspace.addObserver_forKeyPath_options_context(&listener, path, options, std::ptr::null_mut());
+            }
+            std::mem::forget(listener);
+        });
+    });
+}
 
 /// Studios hidden here and not shown since, each with the number of the loop keeping it hidden.
 /// A loop only hides while its entry is here, checked under this lock, so a show is never undone.
@@ -37,10 +125,16 @@ fn with_app<T>(pid: u32, f: impl FnOnce(&NSRunningApplication) -> T) -> Option<T
     })
 }
 
-/// The running Studios.
+/// The running Studios, apart from Roblox's installer, which updates Studio and starts it.
 fn studios() -> Vec<u32> {
+    let studio = |pid: &u32| {
+        crate::localnet::process_name(*pid).is_some_and(|name| {
+            let name = name.to_lowercase();
+            name.starts_with("robloxstudio") && !name.contains("installer")
+        })
+    };
     let pids = crate::localnet::process_ids().unwrap_or_default();
-    pids.into_iter().map(|pid| pid as u32).filter(|pid| super::is_studio(*pid)).collect()
+    pids.into_iter().map(|pid| pid as u32).filter(studio).collect()
 }
 
 /// A process's command line arguments (sysctl KERN_PROCARGS2); empty when they cannot be read.
@@ -116,18 +210,19 @@ fn members(root: u32) -> Vec<u32> {
     members_in(&studios(), root)
 }
 
-/// Hide an app unless it already is.
+/// Hide an app. Asked even when it reads as hidden, as that can be stale off the main thread.
 fn hide(pid: u32) {
-    with_app(pid, |app| app.isHidden() || app.hide());
+    with_app(pid, |app| app.hide());
 }
 
 /// Keep a hidden Studio and its playtest Studios hidden until it is shown, hidden again (which
 /// starts a new loop), or exits. Each is hidden again until `settle` after it starts; a playtest
-/// starting extends the Studio's time too, as starting one may bring it forward. During those
-/// times it hides ten times a second, so a window that comes forward is gone again quickly, and
-/// looks for new Studios twice a second; otherwise it looks once a second, for new playtests.
+/// starting extends the Studio's time too, as starting one may bring it forward. Acts when an app
+/// starts or unhides, and otherwise checks twice a second during those times and once a second
+/// after, for new playtests.
 fn keep_hidden(this: (u32, u64), settle: Duration) {
     let root = this.0;
+    let mut heard = changes();
     let mut until = Instant::now() + settle;
     let running = studios();
     // When each playtest Studio stops being hidden again. One already running, as when a Studio
@@ -135,27 +230,21 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
     let mut seen: HashMap<u32, Instant> = members_in(&running, root).into_iter().map(|m| (m, until)).collect();
     // The Studios looked at for being one this Studio started while starting.
     let mut known: HashSet<u32> = running.into_iter().collect();
-    let mut scan = Instant::now();
     while super::is_studio(root) {
         let now = Instant::now();
-        let mut started = Vec::new();
-        // Listing the Studios reads every process, so it runs less often than hiding.
-        if now >= scan {
-            scan = now + Duration::from_millis(500);
-            let studios = studios();
-            let members = members_in(&studios, root);
-            seen.retain(|member, _| members.contains(member));
-            started = studios
-                .into_iter()
-                .filter(|pid| known.insert(*pid) && now < until)
-                .filter(|pid| !members.contains(pid) && !is_playtest(*pid) && descends(*pid, root))
-                .collect();
-            for member in members {
-                seen.entry(member).or_insert_with(|| {
-                    until = until.max(now + super::STARTUP);
-                    now + super::STARTUP
-                });
-            }
+        let studios = studios();
+        let members = members_in(&studios, root);
+        seen.retain(|member, _| members.contains(member));
+        let started: Vec<u32> = studios
+            .into_iter()
+            .filter(|pid| known.insert(*pid) && now < until)
+            .filter(|pid| !members.contains(pid) && !is_playtest(*pid) && descends(*pid, root))
+            .collect();
+        for member in members {
+            seen.entry(member).or_insert_with(|| {
+                until = until.max(now + super::STARTUP);
+                now + super::STARTUP
+            });
         }
         let roots = hidden_roots();
         if !roots.contains(&this) {
@@ -172,14 +261,14 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
                 unhide_members(root);
                 return;
             }
-            Some(false) => hide(root),
+            _ if now < until => hide(root),
             _ => {}
         }
         drop(roots);
         for pid in started {
             keep(pid, super::STARTUP, false);
         }
-        std::thread::sleep(Duration::from_millis(if now < until { 100 } else { 1000 }));
+        wait_for_change(&mut heard, Duration::from_millis(if now < until { 500 } else { 1000 }));
     }
     hidden_roots().retain(|entry| *entry != this);
 }
@@ -187,6 +276,7 @@ fn keep_hidden(this: (u32, u64), settle: Duration) {
 /// Start keeping a Studio hidden, as a new loop; with `again` false, only unless one already does.
 fn keep(root: u32, settle: Duration, again: bool) {
     static LOOPS: AtomicU64 = AtomicU64::new(0);
+    listen();
     let this = (root, LOOPS.fetch_add(1, Ordering::Relaxed));
     {
         let mut roots = hidden_roots();
@@ -201,30 +291,38 @@ fn keep(root: u32, settle: Duration, again: bool) {
 }
 
 /// Open a file or link; with `hidden`, Studio is hidden as it starts. Answers the Studio process
-/// it started when hidden, found as the Studio that was not running before, as Studio may hand a
-/// place to a new process of its own.
+/// it started when hidden, found as the Studio app that was not running before, as Studio may hand
+/// a place to a new process of its own, and a link may start the installer first.
 pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
     if !hidden {
         return crate::shell::open(target).map(|()| None);
     }
+    listen();
     // One at a time, so two launches never take the same new Studio for their own.
     static LAUNCHING: Mutex<()> = Mutex::new(());
     let _launching = LAUNCHING.lock().unwrap_or_else(|p| p.into_inner());
     let before = studios();
+    let mut heard = changes();
     // `-n` starts a Studio of its own, as Studio does for each place, so `-j` launches it hidden
     // even while another Studio runs; `-g` leaves the app in front where it is.
-    let status = Command::new("open").args(["-n", "-j", "-g", target]).status()?;
+    let quiet = QUIET_QT.iter().flat_map(|variable| ["--env", variable]);
+    let mut status = Command::new("open").args(["-n", "-j", "-g"]).args(quiet).arg(target).status()?;
+    if !status.success() {
+        // An `open` too old for --env fails before it opens anything.
+        status = Command::new("open").args(["-n", "-j", "-g", target]).status()?;
+    }
     if !status.success() {
         return Err(io::Error::other(format!("open exited with {status}")));
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + super::STARTUP;
     while Instant::now() < deadline {
-        // Not a playtest another Studio starts meanwhile.
-        if let Some(pid) = studios().into_iter().find(|pid| !before.contains(pid) && !is_playtest(*pid)) {
+        // An app, not a helper process, and not a playtest another Studio starts meanwhile.
+        let new = |pid: &u32| !before.contains(pid) && !is_playtest(*pid) && with_app(*pid, |_| ()).is_some();
+        if let Some(pid) = studios().into_iter().find(new) {
             keep(pid, super::STARTUP, true);
             return Ok(Some(pid));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        wait_for_change(&mut heard, Duration::from_millis(100));
     }
     Ok(None)
 }
