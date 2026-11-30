@@ -17,8 +17,8 @@ mod platform;
 mod platform {
     use std::collections::HashMap;
     use std::io;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -31,23 +31,25 @@ mod platform {
         JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows::Win32::System::Threading::{
-        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        WaitForSingleObject,
+        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindow, IsWindowVisible, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        ShowWindowAsync, WS_CAPTION, WS_EX_TOOLWINDOW,
+        CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SW_HIDE,
+        SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, w};
 
     /// The windows `hide` hid, by process, so `show` brings back the same ones.
     static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
-    /// Processes opened hidden that are still starting, each with the number of its hiding loop;
-    /// `show` takes one out to end its hiding.
-    static STARTING: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    /// Processes opened hidden that are still starting, each with when its hiding ends. `show` takes
+    /// one out to end its hiding, and windows are only hidden under this lock, so a show is never undone.
+    static STARTING: Mutex<Starting> = Mutex::new(Starting { processes: Vec::new(), hooked: false });
     /// Hidden Studios in a job of ours, by process, with the Studios they started since: a
     /// multiplayer playtest's server and clients.
     static FAMILIES: Mutex<Option<HashMap<u32, Family>>> = Mutex::new(None);
@@ -65,14 +67,24 @@ mod platform {
         adopted: Vec<(u32, isize)>,
     }
 
+    struct Starting {
+        processes: Vec<(u32, Instant)>,
+        /// The `hide_as_shown` thread runs; it ends once no process is starting.
+        hooked: bool,
+    }
+
     // Job notifications, from winnt.h.
     const ACTIVE_PROCESS_ZERO: u32 = 4;
     const NEW_PROCESS: u32 = 6;
     const EXIT_PROCESS: u32 = 7;
     const ABNORMAL_EXIT_PROCESS: u32 = 8;
 
-    fn families() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Family>>> {
+    fn families() -> MutexGuard<'static, Option<HashMap<u32, Family>>> {
         FAMILIES.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn starting() -> MutexGuard<'static, Starting> {
+        STARTING.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The Studios this one started that are still running.
@@ -422,7 +434,7 @@ mod platform {
         set_family_hidden(pid, false);
         let mut front = None;
         for member in members(pid).into_iter().chain([pid]) {
-            STARTING.lock().unwrap_or_else(|p| p.into_inner()).retain(|(starting, _)| *starting != member);
+            starting().processes.retain(|(starting, _)| *starting != member);
             let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
             let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
             let main = main_window(member);
@@ -451,46 +463,85 @@ mod platform {
         !window.is_invalid() && visible(window) && owner(window) == pid
     }
 
-    /// Wait up to `timeout` for the process to exit; true once it is gone.
-    fn exited(pid: u32, timeout: Duration) -> bool {
-        // SAFETY: plain Win32 calls; the handle is closed below. A process that cannot be opened is gone.
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return true };
-        let waited = unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) };
-        let _ = unsafe { CloseHandle(handle) };
-        waited.0 == 0
+    /// Hide the windows a Studio opened hidden shows while it starts, the moment they show: until
+    /// `until`, or until it is shown. One that exits just expires. A call while the process is being
+    /// hidden does nothing.
+    pub fn hide_while_starting(pid: u32, until: Instant) {
+        let mut starting = starting();
+        if starting.processes.iter().any(|(other, _)| *other == pid) {
+            return; // already being hidden
+        }
+        starting.processes.push((pid, until));
+        if !std::mem::replace(&mut starting.hooked, true) {
+            std::thread::spawn(hide_as_shown);
+        }
+        // The windows it already shows. Not remembered: Studio hides most of these itself, and a
+        // later show would bring those back as stray windows.
+        hide(pid, false);
     }
 
-    /// Keep hiding the windows a Studio opened hidden shows while it starts: until `until`, or
-    /// until it is shown or exits. A call while one runs for the process does nothing.
-    pub fn hide_while_starting(pid: u32, until: Instant) {
-        static LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let starting = || STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        // Its own number, so a loop a show ended never ends one a later hide started.
-        let this = (pid, LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        {
-            let mut starting = starting();
-            if starting.iter().any(|(other, _)| *other == pid) {
-                return; // already being hidden
-            }
-            starting.push(this);
+    /// Runs while any process is starting, so it costs nothing at rest: hooks the showing of every
+    /// window on the desktop, and unhooks once the last starting process expires or is shown.
+    fn hide_as_shown() {
+        // SAFETY: an out-of-context hook; its callback runs on this thread while it pumps messages below.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_show),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        // Windows shown after `hide_while_starting` looked but before the hook was in place.
+        let starting_now = starting();
+        for (pid, _) in &starting_now.processes {
+            hide(*pid, false);
         }
-        std::thread::spawn(move || {
-            loop {
-                // Checked and hidden under the lock `show` takes first, so a show is never undone.
-                let starting = starting();
-                if !starting.contains(&this) {
+        drop(starting_now);
+        loop {
+            let wait = {
+                let mut starting = starting();
+                let now = Instant::now();
+                starting.processes.retain(|(_, until)| *until > now);
+                let Some(wait) = starting.processes.iter().map(|(_, until)| *until - now).min() else {
+                    starting.hooked = false;
                     break;
-                }
-                // Not remembered: Studio hides most of these itself, and a later show would bring
-                // those back as stray windows.
-                hide(pid, false);
-                drop(starting);
-                if Instant::now() >= until || exited(pid, Duration::from_millis(100)) {
-                    break;
+                };
+                wait
+            };
+            let mut message = MSG::default();
+            // SAFETY: waits on no handles, only for this thread's messages, which deliver the hook's
+            // events; `message` is a valid out pointer.
+            unsafe {
+                MsgWaitForMultipleObjects(None, false, wait.as_millis() as u32 + 1, QS_ALLINPUT);
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
                 }
             }
-            starting().retain(|other| *other != this);
-        });
+        }
+        // SAFETY: the hook made above, removed once.
+        let _ = unsafe { UnhookWinEvent(hook) };
+    }
+
+    /// The hook's callback. It runs for every window shown on the desktop while hooked, so it is cheap
+    /// for windows not ours: a top-level window of a starting process is hidden at once.
+    unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+        if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+            return;
+        }
+        // SAFETY: a plain query; a closed window reads as having no style.
+        if unsafe { GetWindowLongW(window, GWL_STYLE) } as u32 & WS_CHILD.0 != 0 {
+            return;
+        }
+        let pid = owner(window);
+        let starting = starting();
+        if starting.processes.iter().any(|(starting, until)| *starting == pid && *until > Instant::now()) {
+            // SAFETY: a plain call; a window closed meanwhile is ignored.
+            let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
+        }
     }
 }
 
