@@ -26,14 +26,20 @@
 -- In a Studio Rojo Manager hides, Studio moves the user's cursor to the hidden game view when a
 -- playtest's client starts with mouse lock on (first person, shift lock). So the playtest's server
 -- asks Rojo Manager every few seconds whether its Studio is hidden (and the keep_cursor setting is
--- on), and while it is, flags each player; the client then keeps an invisible modal button, which
--- frees the mouse.
+-- on), and while it is, flags each player and gives them an invisible modal button, which frees the
+-- mouse. The client keeps that button, and undoes every mouse lock, because the button does nothing
+-- while the right mouse button is down.
+-- A client's plugins load after its camera script first locks the mouse. In a multiplayer playtest
+-- the server's button is there before that. In a solo one the server's plugin is late too, so the
+-- Edit-mode plugin slips a small script into Studio's copy of the place, which undoes locks until the
+-- client's plugin takes over (see EARLY_UNLOCK).
 
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
-local VERSION = 15
+local VERSION = 16
 local POLL_URL = "http://localhost:34871/bridge/"
 local REPORT_URL = "http://localhost:34871/rojo-plugins/"
 local OUTPUT_URL = "http://localhost:34871/output"
@@ -47,6 +53,36 @@ local KEEP_CURSOR_ATTRIBUTE = "RojoManagerKeepCursor"
 -- a row (Rojo Manager closed) clear the flags.
 local HIDDEN_RECHECK_SECONDS = 2
 local HIDDEN_RECHECK_MISSES = 3
+-- How many mouse locks a playtest's client undoes per frame. A game that locks again each time it is
+-- undone would otherwise run into Roblox's event re-entrancy limit and fill the Output with errors.
+local MAX_UNLOCKS_PER_FRAME = 4
+-- The LocalScript a hidden Studio's solo playtest gets in ReplicatedFirst, which runs before the camera
+-- script. It is in the edited place only while Studio copies it, and does nothing outside Studio.
+local EARLY_UNLOCK_NAME = "RojoManagerEarlyUnlock"
+local EARLY_UNLOCK_SECONDS = 5
+local EARLY_UNLOCK = string.format(
+	[[
+local RunService = game:GetService("RunService")
+if not RunService:IsStudio() then
+	return
+end
+local UserInputService = game:GetService("UserInputService")
+local unlocks = 0
+local function unlock()
+	if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default and unlocks < %d then
+		unlocks += 1
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	end
+end
+UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(unlock)
+RunService.Heartbeat:Connect(function()
+	unlocks = 0
+	unlock()
+end)
+unlock()
+]],
+	MAX_UNLOCKS_PER_FRAME
+)
 -- The largest backup or capture Rojo Manager accepts, base64 included.
 local MAX_BACKUP_BYTES = 64 * 1024 * 1024
 -- Marks each copy in a backup with the full name it had, so restore finds its parent.
@@ -106,6 +142,9 @@ end
 -- Whether to back up Studio-only instances before Rojo removes them: Rojo Manager's setting, from
 -- its last poll answer.
 local backupsEnabled = true
+
+-- Whether a playtest started now should keep the user's cursor, from the last poll answer too.
+local keepCursorNext = false
 
 -- When something last happened in this Studio: a selection, an edit, or a sync from Rojo. Each
 -- poll says how long ago, so Rojo Manager can close a Studio nobody uses. It counts Output itself.
@@ -574,6 +613,7 @@ local function poll(app, token: {})
 			rojo = status(app),
 			result = result,
 			idle = math.floor(os.clock() - lastActivity),
+			keepCursor = keepCursorNext,
 		}
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
@@ -607,10 +647,14 @@ local function poll(app, token: {})
 		if body and type(body.backups) == "boolean" then
 			backupsEnabled = body.backups
 		end
+		local keep = body ~= nil and body.keepCursor == true
+		local keepChanged = keep ~= keepCursorNext
+		keepCursorNext = keep
 		if body and type(body.command) == "table" then
 			result = run(app, body.command)
-		elseif os.clock() - started < 1 then
-			-- Rojo Manager is not running, or did not hold the poll.
+		elseif os.clock() - started < 1 and not keepChanged then
+			-- Rojo Manager is not running, or did not hold the poll. It answers at once when keepCursor
+			-- changes.
 			task.wait(RETRY_SECONDS)
 		end
 	end
@@ -754,19 +798,30 @@ local function modalGui(): ScreenGui
 end
 
 -- In a playtest's server, for as long as it runs: while Rojo Manager says to keep the cursor, flag
--- each player, as when an agent hides the Studio mid-playtest. Asked first before any client
--- starts; once the window is shown, the setting is off, or Rojo Manager is gone, the flags go.
+-- each player, as when an agent hides the Studio mid-playtest. Once the window is shown, the setting
+-- is off, or Rojo Manager is gone, the flags go, or turn false in a playtest with the early unlock
+-- script, whose client keeps the mouse free until it is told. The button is there before the flag, so
+-- the client adopts it.
 local function keepCursorWhileHidden()
 	local players = game:GetService("Players")
-	local keeping, misses = false, 0
+	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME) ~= nil
+	local keeping: boolean?, misses = nil, 0
 	local function flag(player: Player)
-		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, if keeping then true else nil)
+		local playerGui = player:FindFirstChildOfClass("PlayerGui")
+		local screen = playerGui and playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
+		if keeping and playerGui and not screen then
+			modalGui().Parent = playerGui
+		end
+		player:SetAttribute(KEEP_CURSOR_ATTRIBUTE, if early then keeping else keeping or nil)
+		if not keeping and screen then
+			screen:Destroy()
+		end
 	end
 	players.PlayerAdded:Connect(flag)
 	while true do
 		local answer = keepCursor()
 		misses = if answer == nil then misses + 1 else 0
-		local keep = if answer == nil then keeping and misses < HIDDEN_RECHECK_MISSES else answer
+		local keep = if answer ~= nil then answer elseif misses < HIDDEN_RECHECK_MISSES then keeping else false
 		if keep ~= keeping then
 			keeping = keep
 			for _, player in players:GetPlayers() do
@@ -777,8 +832,8 @@ local function keepCursorWhileHidden()
 	end
 end
 
--- In a playtest's client: while the local player is flagged, keep the modal button in PlayerGui, so
--- mouse lock never starts and Studio leaves the user's cursor alone. The game's own UI code may clear
+-- In a playtest's client: while the local player is flagged, keep the modal button in PlayerGui and
+-- undo every mouse lock, so Studio leaves the user's cursor alone. The game's own UI code may clear
 -- PlayerGui or turn its ScreenGuis off, so a removed button is made again and a disabled one enabled.
 local function freeMouseWhileFlagged()
 	local players = game:GetService("Players")
@@ -788,16 +843,43 @@ local function freeMouseWhileFlagged()
 	end
 	local player = players.LocalPlayer :: Player
 	local playerGui = player:WaitForChild("PlayerGui")
+	local early = game:GetService("ReplicatedFirst"):FindFirstChild(EARLY_UNLOCK_NAME)
+	-- Unflagged means no, except until the server's first answer in a playtest that started unlocked.
+	local function keeps(): boolean
+		local flag = player:GetAttribute(KEEP_CURSOR_ATTRIBUTE)
+		return flag == true or flag == nil and early ~= nil
+	end
 	local gui: ScreenGui? = nil
+	-- On the change itself: a lock set as the right button goes down moves the cursor before the next
+	-- frame. The modal button still covers a game that locks again past the cap.
+	local unlocks = 0
+	local function unlock()
+		if
+			keeps()
+			and UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+			and unlocks < MAX_UNLOCKS_PER_FRAME
+		then
+			unlocks += 1
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		end
+	end
+	UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(unlock)
+	-- A lock left past the cap changes nothing more, so it is undone here.
+	RunService.Heartbeat:Connect(function()
+		unlocks = 0
+		unlock()
+	end)
 	local function update()
 		-- Not while the playtest ends and takes PlayerGui with it.
 		if not playerGui:IsDescendantOf(game) then
 			return
 		end
-		local keep = player:GetAttribute(KEEP_CURSOR_ATTRIBUTE) == true
+		unlock()
+		local keep = keeps()
 		if keep and not gui then
-			local screen = modalGui()
+			local screen = (playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE) or modalGui()) :: ScreenGui
 			gui = screen
+			screen.Enabled = true
 			screen:GetPropertyChangedSignal("Enabled"):Connect(function()
 				screen.Enabled = true
 			end)
@@ -812,14 +894,47 @@ local function freeMouseWhileFlagged()
 				end
 			end)
 			screen.Parent = playerGui
-		elseif not keep and gui then
-			local screen = gui
+		elseif not keep then
+			local screen = gui or playerGui:FindFirstChild(KEEP_CURSOR_ATTRIBUTE)
 			gui = nil
-			screen:Destroy()
+			if screen then
+				screen:Destroy()
+			end
 		end
 	end
 	player:GetAttributeChangedSignal(KEEP_CURSOR_ATTRIBUTE):Connect(update)
 	update()
+	-- Taken over from here on.
+	if early then
+		early:Destroy()
+	end
+end
+
+-- In Edit mode: as a solo playtest starts in a hidden Studio, put the early unlock script in the place
+-- just long enough for Studio to copy it. EditModeActive turns false before Studio makes that copy, and
+-- stays true for a multiplayer playtest.
+local function unlockPlaytestsEarly(app)
+	local replicatedFirst = game:GetService("ReplicatedFirst")
+	local testService = game:GetService("StudioTestService")
+	local function remove()
+		local left = replicatedFirst:FindFirstChild(EARLY_UNLOCK_NAME)
+		if left then
+			left:Destroy()
+		end
+	end
+	remove() -- from a Studio that crashed as a playtest started
+	local changed = testService:GetPropertyChangedSignal("EditModeActive"):Connect(function()
+		remove()
+		if testService.EditModeActive or not keepCursorNext then
+			return
+		end
+		local early = Instance.new("LocalScript")
+		early.Name = EARLY_UNLOCK_NAME
+		early.Source = EARLY_UNLOCK
+		early.Parent = replicatedFirst
+		task.delay(EARLY_UNLOCK_SECONDS, early.Destroy, early)
+	end)
+	table.insert(watching[app], changed)
 end
 
 local Bridge = {}
@@ -851,6 +966,7 @@ function Bridge.attach(app)
 	-- Deferred until App:init has finished, so the host and port the poll reports are set.
 	task.defer(poll, app, token)
 	task.spawn(reportRojoPlugins)
+	task.spawn(unlockPlaytestsEarly, app)
 end
 
 -- Called from App:startSession just before a session starts, so even its first sync is covered.

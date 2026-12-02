@@ -26,6 +26,8 @@ pub struct Link {
 #[derive(Default)]
 struct Inner {
     last_id: u64,
+    /// How often `recheck` was called.
+    rechecks: u64,
     /// Commands not yet handed out, by bridge.
     queued: HashMap<u64, VecDeque<Command>>,
     /// Commands someone waits on, with their bridge and their result once it arrives.
@@ -63,8 +65,26 @@ impl Link {
         }
     }
 
-    /// A poll from `bridge`: record the result it brings, then wait up to `hold` for its next command.
-    pub fn poll(&self, bridge: u64, result: Option<(u64, Result<Value, String>)>, hold: Duration) -> Option<Command> {
+    /// End every held poll without a command, so what its answer says can be looked at again.
+    pub fn recheck(&self) {
+        self.lock().rechecks += 1;
+        self.wake.notify_all();
+    }
+
+    /// How often `recheck` was called. Read it before looking at what a poll's answer says.
+    pub fn rechecks(&self) -> u64 {
+        self.lock().rechecks
+    }
+
+    /// A poll from `bridge`: record the result it brings, then wait up to `hold` for its next command,
+    /// or a `recheck` since `rechecks` was read.
+    pub fn poll(
+        &self,
+        bridge: u64,
+        result: Option<(u64, Result<Value, String>)>,
+        hold: Duration,
+        rechecks: u64,
+    ) -> Option<Command> {
         let deadline = Instant::now() + hold;
         let mut inner = self.lock();
         if let Some((id, result)) = result
@@ -78,7 +98,7 @@ impl Link {
                 return Some(command);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || inner.rechecks != rechecks {
                 return None;
             }
             inner = self.wake.wait_timeout(inner, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
@@ -104,14 +124,23 @@ mod tests {
         let bridge = {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+                let command = link.poll(7, None, Duration::from_secs(5), 0).unwrap();
                 assert_eq!((command.action.as_str(), &command.args), ("status", &json!({})));
-                link.poll(7, Some((command.id, Ok(json!({"status": "Connected"})))), Duration::ZERO)
+                link.poll(7, Some((command.id, Ok(json!({"status": "Connected"})))), Duration::ZERO, 0)
             })
         };
         let result = link.run(7, "status", json!({}), Duration::from_secs(5));
         assert_eq!(result, Ok(json!({"status": "Connected"})));
         assert_eq!(bridge.join().unwrap(), None);
+    }
+
+    #[test]
+    fn a_recheck_ends_a_poll_even_one_that_had_not_started_waiting() {
+        let link = Link::default();
+        let (seen, started) = (link.rechecks(), Instant::now());
+        link.recheck();
+        assert_eq!(link.poll(7, None, Duration::from_secs(5), seen), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -121,9 +150,9 @@ mod tests {
             let link = Arc::clone(&link);
             std::thread::spawn(move || link.run(7, "luau", json!({}), Duration::from_secs(5)))
         };
-        let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+        let command = link.poll(7, None, Duration::from_secs(5), 0).unwrap();
         assert!(link.busy(7) && !link.busy(8));
-        link.poll(7, Some((command.id, Err("boom".into()))), Duration::ZERO);
+        link.poll(7, Some((command.id, Err("boom".into()))), Duration::ZERO, 0);
         assert_eq!(caller.join().unwrap(), Err("boom".into()));
         assert!(!link.busy(7));
     }
@@ -135,6 +164,6 @@ mod tests {
             link.run(7, "status", json!({}), Duration::from_millis(50)).unwrap_err(),
             "Studio did not answer in time."
         );
-        assert_eq!(link.poll(7, None, Duration::ZERO), None);
+        assert_eq!(link.poll(7, None, Duration::ZERO, 0), None);
     }
 }

@@ -131,6 +131,9 @@ pub struct BridgePoll {
     /// Seconds since something last happened in this Studio (bridge 13 and later).
     #[serde(default)]
     pub idle: Option<u64>,
+    /// The keepCursor of the last answer (bridge 16 and later).
+    #[serde(default)]
+    pub keep_cursor: Option<bool>,
 }
 
 /// A command's outcome: its return value, or the error message when not `ok`.

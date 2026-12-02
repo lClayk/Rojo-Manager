@@ -1618,6 +1618,7 @@ impl Engine {
             report.was_hidden |= hidden;
             report.active = Instant::now();
         }
+        self.link.recheck();
         self.changed();
         Ok(())
     }
@@ -1675,6 +1676,7 @@ impl Engine {
             same_studio.for_each(|report| report.keep_cursor = Some(keep));
         }
         save_studios(&state);
+        self.link.recheck();
         Ok(())
     }
 
@@ -1686,6 +1688,12 @@ impl Engine {
         let reports = state.bridges.values().filter(|report| report.pid == Some(pid));
         let agent = reports.filter_map(|r| Some((r.seen, r.keep_cursor?))).max_by_key(|(seen, _)| *seen).map(|c| c.1);
         state.config.settings.keep_cursor.keeps(agent)
+    }
+
+    /// Whether a playtest this Edit-mode bridge's Studio starts now should keep the user's cursor.
+    fn bridge_keeps_cursor(&self, id: u64) -> bool {
+        let pid = self.lock().bridges.get(&id).and_then(|report| report.pid);
+        pid.is_some_and(|pid| studio_process::hidden(pid) == Some(true) && self.keeps_cursor(pid))
     }
 
     /// Run a command in one Studio window through its bridge and wait for the result.
@@ -2567,6 +2575,7 @@ impl Engine {
                 report.was_hidden |= hidden;
                 report.active = Instant::now();
             }
+            self.link.recheck();
             self.changed();
             return Ok(place);
         }
@@ -2786,6 +2795,7 @@ impl Engine {
         config::save(&config)?;
         state.config = config;
         drop(state);
+        self.link.recheck();
         self.changed();
         Ok(())
     }
@@ -3274,9 +3284,21 @@ impl ControlHandler for Control {
             };
             (result.id, outcome)
         });
-        let command = self.0.link.poll(id, result, BRIDGE_HOLD);
+        // A bridge that has the wrong idea of keepCursor hears at once: a playtest may start any time.
+        let deadline = Instant::now() + BRIDGE_HOLD;
+        let mut result = result;
+        let command = loop {
+            let rechecks = self.0.link.rechecks();
+            let outdated = poll.keep_cursor.is_some_and(|told| told != self.0.bridge_keeps_cursor(id));
+            let hold = if outdated { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
+            let command = self.0.link.poll(id, result.take(), hold, rechecks);
+            if command.is_some() || hold.is_zero() {
+                break command;
+            }
+        };
         let backups = self.0.settings().backups;
         json!({
+            "keepCursor": self.0.bridge_keeps_cursor(id),
             "port": offer.map(|(port, _)| port),
             "accept": offer.is_some_and(|(_, accept)| accept),
             "backups": backups,
