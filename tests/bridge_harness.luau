@@ -181,6 +181,14 @@ local services = {
 			return false
 		end,
 	},
+	-- For keeping the cursor in playtests, which this stand-in never starts.
+	UserInputService = {},
+	ReplicatedFirst = {
+		FindFirstChild = function()
+			return nil
+		end,
+	},
+	StudioTestService = { EditModeActive = true, GetPropertyChangedSignal = signal },
 	PluginGuiService = {
 		GetChildren = function()
 			return {}
