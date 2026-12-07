@@ -726,8 +726,11 @@ fn local_place(project: &config::Project) -> Option<PathBuf> {
     }
 }
 
+/// Whether two saved folder paths are the same folder, whatever their case, trailing separator, or
+/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`.
 fn same_path(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+    let plain = |path: &str| path.trim_end_matches(['\\', '/']).replace('\\', "/").to_ascii_lowercase();
+    plain(a) == plain(b)
 }
 
 impl Engine {
@@ -3891,5 +3894,6 @@ mod tests {
     fn project_paths_compare_like_windows() {
         assert!(same_path("C:\\Games\\A\\", "c:\\games\\a"));
         assert!(!same_path("C:\\Games\\A", "C:\\Games\\AB"));
+        assert!(same_path("C:\\Games\\A", "C:/Games/A/"));
     }
 }
