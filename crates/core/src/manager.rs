@@ -726,25 +726,30 @@ fn local_place(project: &config::Project) -> Option<PathBuf> {
     }
 }
 
-/// Whether two saved folder paths are the same folder, whatever their case, trailing separator, or
-/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`. `.` and `..` are
-/// followed, even to a folder that is gone, and folders that exist are resolved, so a link to the
-/// folder is the same one too.
+/// Whether two saved folder paths are the same folder, whatever their case or trailing separator.
+/// When both folders exist, they are resolved, links and all. Otherwise the paths are compared as
+/// written, following `.` and `..`, so a listed folder that is gone still matches; on Windows,
+/// `C:\Games\A` from the window and `C:/Games/A` from an agent are the same.
 fn same_path(a: &str, b: &str) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    }
     let plain = |path: &str| {
-        let mut parts = Vec::new();
-        for part in Path::new(&path.replace('\\', "/")).components() {
-            match part {
-                Component::CurDir => {}
-                Component::ParentDir => {
+        let mut parts: Vec<Component> = Vec::new();
+        for part in Path::new(path).components() {
+            match (part, parts.last()) {
+                (Component::CurDir, _) => {}
+                (Component::ParentDir, Some(Component::Normal(_))) => {
                     parts.pop();
                 }
-                part => parts.push(part.as_os_str().to_string_lossy().to_ascii_lowercase()),
+                // The root's parent is the root.
+                (Component::ParentDir, Some(Component::RootDir | Component::Prefix(_))) => {}
+                (part, _) => parts.push(part),
             }
         }
-        parts
+        parts.iter().map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase()).collect::<Vec<_>>()
     };
-    plain(a) == plain(b) || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    plain(a) == plain(b)
 }
 
 impl Engine {
@@ -3926,11 +3931,13 @@ mod tests {
     }
 
     #[test]
-    fn project_paths_compare_like_windows() {
-        assert!(same_path("C:\\Games\\A\\", "c:\\games\\a"));
-        assert!(!same_path("C:\\Games\\A", "C:\\Games\\AB"));
-        assert!(same_path("C:\\Games\\A", "C:/Games/A/"));
-        assert!(same_path("C:\\Games\\A", "C:\\Games\\.\\B\\..\\A"));
-        assert!(!same_path("C:\\Games\\A", "D:\\Games\\A"));
+    fn project_paths_match_however_they_are_written() {
+        assert!(same_path("/Games/A/", "/games/a"));
+        assert!(!same_path("/Games/A", "/Games/AB"));
+        assert!(same_path("/Games/A", "/../Games/./B/../A"));
+        if cfg!(windows) {
+            assert!(same_path("C:\\Games\\A", "c:/games/a/"));
+            assert!(!same_path("C:\\Games\\A", "D:\\Games\\A"));
+        }
     }
 }
