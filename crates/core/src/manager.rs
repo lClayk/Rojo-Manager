@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -727,10 +727,23 @@ fn local_place(project: &config::Project) -> Option<PathBuf> {
 }
 
 /// Whether two saved folder paths are the same folder, whatever their case, trailing separator, or
-/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`. Folders that exist
-/// are also resolved, so `C:\Games\..\Games\A` or a link to the folder is the same one too.
+/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`. `.` and `..` are
+/// followed, even to a folder that is gone, and folders that exist are resolved, so a link to the
+/// folder is the same one too.
 fn same_path(a: &str, b: &str) -> bool {
-    let plain = |path: &str| path.trim_end_matches(['\\', '/']).replace('\\', "/").to_ascii_lowercase();
+    let plain = |path: &str| {
+        let mut parts = Vec::new();
+        for part in Path::new(&path.replace('\\', "/")).components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                part => parts.push(part.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            }
+        }
+        parts
+    };
     plain(a) == plain(b) || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
@@ -2386,9 +2399,10 @@ impl Engine {
         Ok(name)
     }
 
-    /// Refuse `path` before anything is written in it when a listed project already has that folder,
-    /// even one whose folder is gone, as `register` would after.
+    /// Refuse `path` before anything is written in it when `register` would after: a drive, or a
+    /// folder a listed project already has, even one whose folder is gone.
     fn check_folder_free(&self, path: &Path) -> Result<(), String> {
+        path.file_name().ok_or("Choose a folder, not a drive")?;
         let path = path.to_string_lossy();
         match self.lock().config.projects.iter().find(|p| same_path(&p.path, &path)) {
             Some(other) => Err(format!("{} already has that folder", other.name)),
@@ -3718,7 +3732,9 @@ mod tests {
         assert!(engine.add_projects(&detour).unwrap_err().contains("already has that folder"));
         // A listed project's deleted folder is refused before anything is written in it.
         std::fs::remove_dir_all(&copy).unwrap();
-        assert!(engine.create_project(&copy).unwrap_err().contains("already has that folder") && !copy.exists());
+        for path in [&copy, &detour] {
+            assert!(engine.create_project(path).unwrap_err().contains("already has that folder") && !copy.exists());
+        }
     }
 
     #[test]
@@ -3914,5 +3930,7 @@ mod tests {
         assert!(same_path("C:\\Games\\A\\", "c:\\games\\a"));
         assert!(!same_path("C:\\Games\\A", "C:\\Games\\AB"));
         assert!(same_path("C:\\Games\\A", "C:/Games/A/"));
+        assert!(same_path("C:\\Games\\A", "C:\\Games\\.\\B\\..\\A"));
+        assert!(!same_path("C:\\Games\\A", "D:\\Games\\A"));
     }
 }
