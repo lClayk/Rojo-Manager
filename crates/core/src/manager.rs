@@ -727,10 +727,11 @@ fn local_place(project: &config::Project) -> Option<PathBuf> {
 }
 
 /// Whether two saved folder paths are the same folder, whatever their case, trailing separator, or
-/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`.
+/// slashes: the window saves `C:\Games\A` where an agent may pass `C:/Games/A`. Folders that exist
+/// are also resolved, so `C:\Games\..\Games\A` or a link to the folder is the same one too.
 fn same_path(a: &str, b: &str) -> bool {
     let plain = |path: &str| path.trim_end_matches(['\\', '/']).replace('\\', "/").to_ascii_lowercase();
-    plain(a) == plain(b)
+    plain(a) == plain(b) || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 impl Engine {
@@ -2385,9 +2386,20 @@ impl Engine {
         Ok(name)
     }
 
+    /// Refuse `path` before anything is written in it when a listed project already has that folder,
+    /// even one whose folder is gone, as `register` would after.
+    fn check_folder_free(&self, path: &Path) -> Result<(), String> {
+        let path = path.to_string_lossy();
+        match self.lock().config.projects.iter().find(|p| same_path(&p.path, &path)) {
+            Some(other) => Err(format!("{} already has that folder", other.name)),
+            None => Ok(()),
+        }
+    }
+
     /// Make a Rojo project in `path`, a new or empty folder, with `rojo init`, and add it with a
     /// local place. Returns its name.
     pub fn create_project(&self, path: &Path) -> Result<String, String> {
+        self.check_folder_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         scaffold::create(&rojo, path)?;
         let name = self.register(path, None, None, true)?;
@@ -2400,6 +2412,7 @@ impl Engine {
     /// services become files, and a copy of the place, map and all, becomes the project's local place.
     /// Returns its name.
     pub fn convert_place(&self, file: &Path, path: &Path) -> Result<String, String> {
+        self.check_folder_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         if !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
             return Err("Choose a .rbxl place file. In Studio, File > Save to File saves one.".into());
@@ -3700,6 +3713,12 @@ mod tests {
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::write(copy.join("default.project.json"), "{}").unwrap();
         assert_eq!(engine.add_projects(&copy).unwrap(), ["game 2"]);
+        // The same folder by another route is not added twice.
+        let detour = folders.path().join("worktree").join("..").join("worktree").join("game");
+        assert!(engine.add_projects(&detour).unwrap_err().contains("already has that folder"));
+        // A listed project's deleted folder is refused before anything is written in it.
+        std::fs::remove_dir_all(&copy).unwrap();
+        assert!(engine.create_project(&copy).unwrap_err().contains("already has that folder") && !copy.exists());
     }
 
     #[test]
