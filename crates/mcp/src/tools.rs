@@ -131,7 +131,8 @@ pub fn specs(settings: Settings) -> Value {
         },
         {
             "name": "manage_project",
-            "description": "add: a Rojo project folder, or a parent whose project subfolders are all added. create: \
+            "description": "add: a Rojo project folder, or a parent whose project subfolders are all added. A \
+                project is named after its folder, with a number when that name is taken. create: \
                 rojo init in a new or empty folder. convert: a project from a .rbxl place, whose code services \
                 become files and whose copy becomes its local place. update: any of the settings below; renaming \
                 or changing the port needs the server stopped. remove: stops the server and drops the project; \

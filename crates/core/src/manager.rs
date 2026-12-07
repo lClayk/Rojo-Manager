@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -726,8 +726,30 @@ fn local_place(project: &config::Project) -> Option<PathBuf> {
     }
 }
 
+/// Whether two saved folder paths are the same folder, whatever their case or trailing separator.
+/// When both folders exist, they are resolved, links and all. Otherwise the paths are compared as
+/// written, following `.` and `..`, so a listed folder that is gone still matches; on Windows,
+/// `C:\Games\A` from the window and `C:/Games/A` from an agent are the same.
 fn same_path(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    }
+    let plain = |path: &str| {
+        let mut parts: Vec<Component> = Vec::new();
+        for part in Path::new(path).components() {
+            match (part, parts.last()) {
+                (Component::CurDir, _) => {}
+                (Component::ParentDir, Some(Component::Normal(_))) => {
+                    parts.pop();
+                }
+                // The root's parent is the root.
+                (Component::ParentDir, Some(Component::RootDir | Component::Prefix(_))) => {}
+                (part, _) => parts.push(part),
+            }
+        }
+        parts.iter().map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase()).collect::<Vec<_>>()
+    };
+    plain(a) == plain(b)
 }
 
 impl Engine {
@@ -2100,8 +2122,9 @@ impl Engine {
     }
 
     /// Save the project at `path` on the first free port and return its name. Without a
-    /// `project_file`, default.project.json is preferred. A lane takes the folder's name with a number
-    /// when that name is taken. With `local`, the project gets a local place and auto-connect.
+    /// `project_file`, default.project.json is preferred. A project takes its folder's name, with a
+    /// number when that name is taken, such as the same folder in a git worktree. With `local`, the
+    /// project gets a local place and auto-connect.
     fn register(
         &self,
         path: &Path,
@@ -2127,11 +2150,10 @@ impl Engine {
         if let Some(other) = state.config.projects.iter().find(|p| same_path(&p.path, &path_text)) {
             return Err(format!("{} already has that folder", other.name));
         }
-        let name = match lane.is_some() {
-            true => (1..).map(|n| if n == 1 { folder.clone() } else { format!("{folder} {n}") }).find(|n| !taken(n)),
-            false => Some(folder.clone()).filter(|n| !taken(n)),
-        };
-        let name = name.ok_or_else(|| format!("A project named {folder} is already registered"))?;
+        let name = (1..)
+            .map(|n| if n == 1 { folder.clone() } else { format!("{folder} {n}") })
+            .find(|n| !taken(n))
+            .ok_or("No free project name")?;
         let used: HashSet<u16> = state.config.projects.iter().map(|p| p.port).collect();
         let listening = localnet::listeners().unwrap_or_default();
         let port = (FIRST_PORT..=u16::MAX)
@@ -2382,15 +2404,13 @@ impl Engine {
         Ok(name)
     }
 
-    /// Refuse a new project's folder before anything is written in it, when `register` would refuse
-    /// its name (a project is named after its folder).
-    fn check_name_free(&self, path: &Path) -> Result<(), String> {
-        let folder =
-            path.file_name().map(|n| n.to_string_lossy().to_lowercase()).ok_or("Choose a folder, not a drive")?;
-        match self.lock().config.projects.iter().find(|p| p.name.to_lowercase() == folder) {
-            Some(other) => {
-                Err(format!("A project named {} is already registered. Choose another folder name.", other.name))
-            }
+    /// Refuse `path` before anything is written in it when `register` would after: a drive, or a
+    /// folder a listed project already has, even one whose folder is gone.
+    fn check_folder_free(&self, path: &Path) -> Result<(), String> {
+        path.file_name().ok_or("Choose a folder, not a drive")?;
+        let path = path.to_string_lossy();
+        match self.lock().config.projects.iter().find(|p| same_path(&p.path, &path)) {
+            Some(other) => Err(format!("{} already has that folder", other.name)),
             None => Ok(()),
         }
     }
@@ -2398,7 +2418,7 @@ impl Engine {
     /// Make a Rojo project in `path`, a new or empty folder, with `rojo init`, and add it with a
     /// local place. Returns its name.
     pub fn create_project(&self, path: &Path) -> Result<String, String> {
-        self.check_name_free(path)?;
+        self.check_folder_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         scaffold::create(&rojo, path)?;
         let name = self.register(path, None, None, true)?;
@@ -2411,7 +2431,7 @@ impl Engine {
     /// services become files, and a copy of the place, map and all, becomes the project's local place.
     /// Returns its name.
     pub fn convert_place(&self, file: &Path, path: &Path) -> Result<String, String> {
-        self.check_name_free(path)?;
+        self.check_folder_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         if !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
             return Err("Choose a .rbxl place file. In Studio, File > Save to File saves one.".into());
@@ -3663,9 +3683,6 @@ mod tests {
         let main = folder("main");
         engine.add_projects(&main).unwrap();
         assert!(engine.create_lane("Missing", &folder("other"), None).is_err());
-        // A new project named like one already listed is refused before anything is written.
-        let taken = folders.path().join("new").join("mygame");
-        assert!(engine.create_project(&taken).unwrap_err().contains("already registered") && !taken.exists());
         // A copy without the parent's project file is refused, not served from another file.
         let wrong = folders.path().join("wrong");
         std::fs::create_dir_all(&wrong).unwrap();
@@ -3710,6 +3727,19 @@ mod tests {
         engine.sweep_places();
         assert!(!stray.exists() && !lock.exists() && !baseplate.exists());
         assert!(saved.exists() && !baseplate_list().exists());
+        // A folder named like a listed project, in any case, gets a number, as a worktree's copy does.
+        let copy = folders.path().join("worktree").join("game");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("default.project.json"), "{}").unwrap();
+        assert_eq!(engine.add_projects(&copy).unwrap(), ["game 2"]);
+        // The same folder by another route is not added twice.
+        let detour = folders.path().join("worktree").join("..").join("worktree").join("game");
+        assert!(engine.add_projects(&detour).unwrap_err().contains("already has that folder"));
+        // A listed project's deleted folder is refused before anything is written in it.
+        std::fs::remove_dir_all(&copy).unwrap();
+        for path in [&copy, &detour] {
+            assert!(engine.create_project(path).unwrap_err().contains("already has that folder") && !copy.exists());
+        }
     }
 
     #[test]
@@ -3901,8 +3931,13 @@ mod tests {
     }
 
     #[test]
-    fn project_paths_compare_like_windows() {
-        assert!(same_path("C:\\Games\\A\\", "c:\\games\\a"));
-        assert!(!same_path("C:\\Games\\A", "C:\\Games\\AB"));
+    fn project_paths_match_however_they_are_written() {
+        assert!(same_path("/Games/A/", "/games/a"));
+        assert!(!same_path("/Games/A", "/Games/AB"));
+        assert!(same_path("/Games/A", "/../Games/./B/../A"));
+        if cfg!(windows) {
+            assert!(same_path("C:\\Games\\A", "c:/games/a/"));
+            assert!(!same_path("C:\\Games\\A", "D:\\Games\\A"));
+        }
     }
 }
