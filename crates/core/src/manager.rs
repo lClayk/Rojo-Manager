@@ -2100,8 +2100,9 @@ impl Engine {
     }
 
     /// Save the project at `path` on the first free port and return its name. Without a
-    /// `project_file`, default.project.json is preferred. A lane takes the folder's name with a number
-    /// when that name is taken. With `local`, the project gets a local place and auto-connect.
+    /// `project_file`, default.project.json is preferred. A project takes its folder's name, with a
+    /// number when that name is taken, such as the same folder in a git worktree. With `local`, the
+    /// project gets a local place and auto-connect.
     fn register(
         &self,
         path: &Path,
@@ -2127,11 +2128,10 @@ impl Engine {
         if let Some(other) = state.config.projects.iter().find(|p| same_path(&p.path, &path_text)) {
             return Err(format!("{} already has that folder", other.name));
         }
-        let name = match lane.is_some() {
-            true => (1..).map(|n| if n == 1 { folder.clone() } else { format!("{folder} {n}") }).find(|n| !taken(n)),
-            false => Some(folder.clone()).filter(|n| !taken(n)),
-        };
-        let name = name.ok_or_else(|| format!("A project named {folder} is already registered"))?;
+        let name = (1..)
+            .map(|n| if n == 1 { folder.clone() } else { format!("{folder} {n}") })
+            .find(|n| !taken(n))
+            .ok_or("No free project name")?;
         let used: HashSet<u16> = state.config.projects.iter().map(|p| p.port).collect();
         let listening = localnet::listeners().unwrap_or_default();
         let port = (FIRST_PORT..=u16::MAX)
@@ -2382,23 +2382,9 @@ impl Engine {
         Ok(name)
     }
 
-    /// Refuse a new project's folder before anything is written in it, when `register` would refuse
-    /// its name (a project is named after its folder).
-    fn check_name_free(&self, path: &Path) -> Result<(), String> {
-        let folder =
-            path.file_name().map(|n| n.to_string_lossy().to_lowercase()).ok_or("Choose a folder, not a drive")?;
-        match self.lock().config.projects.iter().find(|p| p.name.to_lowercase() == folder) {
-            Some(other) => {
-                Err(format!("A project named {} is already registered. Choose another folder name.", other.name))
-            }
-            None => Ok(()),
-        }
-    }
-
     /// Make a Rojo project in `path`, a new or empty folder, with `rojo init`, and add it with a
     /// local place. Returns its name.
     pub fn create_project(&self, path: &Path) -> Result<String, String> {
-        self.check_name_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         scaffold::create(&rojo, path)?;
         let name = self.register(path, None, None, true)?;
@@ -2411,7 +2397,6 @@ impl Engine {
     /// services become files, and a copy of the place, map and all, becomes the project's local place.
     /// Returns its name.
     pub fn convert_place(&self, file: &Path, path: &Path) -> Result<String, String> {
-        self.check_name_free(path)?;
         let rojo = tooling::find_tool("Rojo").ok_or("Rojo is not installed. Install it in Settings.")?;
         if !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rbxl")) {
             return Err("Choose a .rbxl place file. In Studio, File > Save to File saves one.".into());
@@ -3663,9 +3648,6 @@ mod tests {
         let main = folder("main");
         engine.add_projects(&main).unwrap();
         assert!(engine.create_lane("Missing", &folder("other"), None).is_err());
-        // A new project named like one already listed is refused before anything is written.
-        let taken = folders.path().join("new").join("mygame");
-        assert!(engine.create_project(&taken).unwrap_err().contains("already registered") && !taken.exists());
         // A copy without the parent's project file is refused, not served from another file.
         let wrong = folders.path().join("wrong");
         std::fs::create_dir_all(&wrong).unwrap();
@@ -3710,6 +3692,11 @@ mod tests {
         engine.sweep_places();
         assert!(!stray.exists() && !lock.exists() && !baseplate.exists());
         assert!(saved.exists() && !baseplate_list().exists());
+        // A folder named like a listed project, in any case, gets a number, as a worktree's copy does.
+        let copy = folders.path().join("worktree").join("game");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("default.project.json"), "{}").unwrap();
+        assert_eq!(engine.add_projects(&copy).unwrap(), ["game 2"]);
     }
 
     #[test]

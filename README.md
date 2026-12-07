@@ -22,7 +22,7 @@ Questions, feedback, and release updates are on the [DevForum thread](https://de
 
 ## Projects
 
-Click **Add project** to add a folder with a `*.project.json` file, make a new project with `rojo init`, or convert a `.rbxl` place into a project (Rojo 7.7 or later). Each project gets a free port. Click **Start**.
+Click **Add project** to add a folder with a `*.project.json` file, make a new project with `rojo init`, or convert a `.rbxl` place into a project (Rojo 7.7 or later). Each project gets a free port and its folder's name, with a number when another project has that name, such as the same folder in a git worktree. Click **Start**.
 
 - **Set place** links the project to a Roblox place: paste a place ID or link, and **Open Studio** opens it. Type `local` for an unpublished place file the manager builds from the project.
 - **Auto-connect** connects Rojo on its own while that place is open in Studio and the server runs.
